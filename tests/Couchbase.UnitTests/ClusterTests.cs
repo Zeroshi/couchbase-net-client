@@ -38,6 +38,7 @@ namespace Couchbase.UnitTests
         [InlineData(null, "couchbase://\t@localhost", null, null)]
         public void WithConnectionString_Sets_Username_Unless_Provided(string username, string connectionString, string expectedUserNamePreSet, string expectedUserNamePostSet)
         {
+#pragma warning disable CS0618 // Type or member is obsolete
             var clusterOptionsPreSet = new ClusterOptions() {UserName = username}.WithConnectionString(connectionString);
             Assert.Equal(expectedUserNamePreSet, clusterOptionsPreSet.UserName);
 
@@ -45,6 +46,7 @@ namespace Couchbase.UnitTests
 
             clusterOptionsPostSet.UserName = username;
             Assert.Equal(expectedUserNamePostSet, clusterOptionsPostSet.UserName);
+#pragma warning restore CS0618 // Type or member is obsolete
         }
 
         #endregion
@@ -61,20 +63,22 @@ namespace Couchbase.UnitTests
                 Status = Couchbase.Core.IO.Operations.ResponseStatus.BucketNotConnected
             };
 
-            mockNode.Setup(n => n.GetClusterMap(null, default)).Throws(() => new CouchbaseException(errorContext));
+            mockNode.Setup(n => n.GetClusterConfig(null, null, It.IsAny<CancellationToken>())).Throws(() => new CouchbaseException(errorContext));
             var nodeFactory = new Mock<Couchbase.Core.DI.IClusterNodeFactory>();
             nodeFactory.Setup(nf => nf.CreateAndConnectAsync(It.IsAny<HostEndpointWithPort>(), It.IsAny<CancellationToken>()))
                 .Returns(Task.FromResult(mockNode.Object));
 
-            var cluster = new Cluster(ClusterOptions.Default
+#pragma warning disable CS0618 // Type or member is obsolete
+            using var cluster = new Cluster(ClusterOptions.Default
                 .WithCredentials("Administrator", "password")
                 .WithConnectionString("couchbases://HostThatDoesNotExist.NoSuchDomain")
+#pragma warning restore CS0618 // Type or member is obsolete
                 .WithDnsResolver(dnsResolver.Object)
                 .AddClusterService(nodeFactory.Object)
                 );
             await ((Couchbase.Core.Bootstrapping.IBootstrappable)cluster).BootStrapAsync();
             await Assert.ThrowsAsync<NotSupportedException>(async () =>
-                await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false)).ConfigureAwait(false);
+                await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(1)));
         }
 
         #endregion
@@ -97,18 +101,21 @@ namespace Couchbase.UnitTests
                 .SetupGet(m => m.RetryReason)
                 .Returns(RetryReason.NoRetry);
 
-                var queryClient = new Mock<IQueryClient>();
+            var queryClient = new Mock<IQueryClient>();
             queryClient
-                .Setup(m => m.QueryAsync<TestClass>(It.IsAny<string>(), It.IsAny<QueryOptions>()))
+                .Setup(m => m.QueryAsync<TestClass>(It.IsAny<string>(), It.IsAny<QueryOptions>(), It.IsAny<IRequest>()))
                 .ReturnsAsync(queryResult.Object);
 
+#pragma warning disable CS0618 // Type or member is obsolete
             var options = new ClusterOptions().WithCredentials("u", "p")
                 .WithConnectionString("couchbase://localhost");
+#pragma warning restore CS0618 // Type or member is obsolete
 
             var cluster = new Mock<Cluster>(options)
             {
                 CallBase = true
             };
+            using var clusterObject = cluster.Object; // CallBase starts a real ClusterContext
             cluster
                 .Setup(m => m.EnsureBootstrapped())
                 .Returns(Task.CompletedTask);
@@ -116,7 +123,7 @@ namespace Couchbase.UnitTests
 
             // Act
 
-            var result = await cluster.Object.QueryAsync<TestClass>("SELECT * FROM `default`").ConfigureAwait(false);
+            var result = await cluster.Object.QueryAsync<TestClass>("SELECT * FROM `default`");
 
             // Assert
 
@@ -145,16 +152,19 @@ namespace Couchbase.UnitTests
 
             var analyticsClient = new Mock<IAnalyticsClient>();
             analyticsClient
-                .Setup(m => m.QueryAsync<TestClass>(It.IsAny<string>(), It.IsAny<AnalyticsOptions>()))
+                .Setup(m => m.QueryAsync<TestClass>(It.IsAny<string>(), It.IsAny<AnalyticsOptions>(), It.IsAny<IRequest>()))
                 .ReturnsAsync(analyticsResult.Object);
 
+#pragma warning disable CS0618 // Type or member is obsolete
             var options = new ClusterOptions().WithCredentials("u", "p")
                 .WithConnectionString("couchbase://localhost");
+#pragma warning restore CS0618 // Type or member is obsolete
 
             var cluster = new Mock<Cluster>(options)
             {
                 CallBase = true
             };
+            using var clusterObject = cluster.Object; // CallBase starts a real ClusterContext
             cluster
                 .Setup(m => m.EnsureBootstrapped())
                 .Returns(Task.CompletedTask);
@@ -162,7 +172,7 @@ namespace Couchbase.UnitTests
 
             // Act
 
-            var result = await cluster.Object.AnalyticsQueryAsync<TestClass>("SELECT * FROM `default`").ConfigureAwait(false);
+            var result = await cluster.Object.AnalyticsQueryAsync<TestClass>("SELECT * FROM `default`");
 
             // Assert
 

@@ -147,6 +147,27 @@ namespace Couchbase.UnitTests.Core.IO.Serializers
         }
 
         [Fact]
+        public void Deserialize_ByteArray_FromJsonBase64String_RoundTrips()
+        {
+            // Regression test for CBSE-22994 / NCBC-4069.
+            // A byte[] stored as a JSON value is a quoted Base64 string (e.g. the sub-document
+            // array elements used by PersistentQueue<byte[]> / PersistentList<byte[]>).
+            // Deserialize<byte[]> must JSON-decode that string back to the original bytes,
+            // NOT return the raw buffer (the quote chars + Base64 text), which silently corrupts.
+
+            // Arrange
+            var serializer = new DefaultSerializer();
+            var original = new byte[] { 10, 36, 102, 50, 56, 98, 49, 51 };
+            var json = Encoding.UTF8.GetBytes("\"" + Convert.ToBase64String(original) + "\"");
+
+            // Act
+            var result = serializer.Deserialize<byte[]>(new ReadOnlyMemory<byte>(json));
+
+            // Assert
+            Assert.Equal(original, result);
+        }
+
+        [Fact]
         public void Deserialize_BoundarySurrogatePair_Success()
         {
             // Arrange
@@ -275,7 +296,11 @@ namespace Couchbase.UnitTests.Core.IO.Serializers
 #if NET6_0_OR_GREATER
             Assert.Equal(PersonExampleExpectedJson, Encoding.UTF8.GetString(writer.WrittenSpan));
 #else
-            writer.FlushAsync().GetAwaiter().GetResult(); // completes synchronously
+            // A PipeWriter over a MemoryStream flushes synchronously, so blocking here cannot
+            // deadlock. AsTask() because blocking directly on a ValueTask is not guaranteed to wait.
+#pragma warning disable xUnit1031
+            writer.FlushAsync().AsTask().GetAwaiter().GetResult();
+#pragma warning restore xUnit1031
 
             Assert.Equal(PersonExampleExpectedJson, Encoding.UTF8.GetString(memoryStream.ToArray()));
 #endif

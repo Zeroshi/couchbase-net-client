@@ -18,9 +18,11 @@ namespace Couchbase.LoadTests.Core.IO.Connections
         [GlobalSetup]
         public async Task GlobalSetup()
         {
+#pragma warning disable CS0618 // Type or member is obsolete
             var options = new ClusterOptions()
                 .WithConnectionString("couchbase://localhost")
                 .WithCredentials("Administrator", "password");
+#pragma warning restore CS0618 // Type or member is obsolete
 
             _cluster = await Cluster.ConnectAsync(options);
 
@@ -29,13 +31,13 @@ namespace Couchbase.LoadTests.Core.IO.Connections
 
             _key = Guid.NewGuid().ToString();
 
-            await _collection.InsertAsync(_key, new {name = "mike"}).ConfigureAwait(false);
+            await _collection.InsertAsync(_key, new {name = "mike"});
         }
 
         [GlobalCleanup]
         public async Task GlobalCleanup()
         {
-            await _collection.RemoveAsync(_key).ConfigureAwait(false);
+            await _collection.RemoveAsync(_key);
 
             _cluster.Dispose();
         }
@@ -47,7 +49,7 @@ namespace Couchbase.LoadTests.Core.IO.Connections
             {
                 for (var i = 0; i < 100; i++)
                 {
-                    using var result = await _collection.GetAsync(_key).ConfigureAwait(false);
+                    using var result = await _collection.GetAsync(_key);
                 }
             }
 
@@ -55,7 +57,7 @@ namespace Couchbase.LoadTests.Core.IO.Connections
                 .Select(_ => DoOneHundredGets())
                 .ToList();
 
-            await Task.WhenAll(parallelTasks).ConfigureAwait(false);
+            await Task.WhenAll(parallelTasks);
         }
     }
 }

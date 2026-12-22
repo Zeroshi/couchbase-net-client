@@ -21,7 +21,7 @@ namespace Couchbase.IntegrationTests.Utils
     /// </remarks>
     public class CouchbaseVersionDependentFact : FactAttribute
     {
-        public static Lazy<string> ServerVersion = new(() =>
+        public static readonly Lazy<string> ServerVersion = new(() =>
         {
             var currentVersion = System.Environment.GetEnvironmentVariable("CB_SERVER_VERSION");
             if (string.IsNullOrEmpty(currentVersion))
@@ -43,11 +43,13 @@ namespace Couchbase.IntegrationTests.Utils
                     versionEndpoint.Path = "versions";
                     versionEndpoint.Query = string.Empty;
                     versionEndpoint.Port = 8091;
+#pragma warning disable CS0618 // Type or member is obsolete
                     versionEndpoint.UserName = clusterOptions.UserName ?? versionEndpoint.UserName;
                     versionEndpoint.Password = clusterOptions.Password ?? versionEndpoint.Password;
 
                     using var httpClient = new HttpClient();
                     var authString = $"{clusterOptions.UserName}:{clusterOptions.Password}";
+#pragma warning restore CS0618 // Type or member is obsolete
                     var base64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(authString));
                     httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", base64);
                     var responseJsonString = httpClient.GetStringAsync(versionEndpoint.Uri).Result;
@@ -61,7 +63,7 @@ namespace Couchbase.IntegrationTests.Utils
             return currentVersion ?? "7.5";
         });
 
-        public static Lazy<string> CertPath = new(() =>
+        public static readonly Lazy<string> CertPath = new(() =>
             {
 
                 var _settings = new ConfigurationBuilder()

@@ -65,7 +65,7 @@ public class CollectionQueryIndexManagerTests
     {
         queryClient = new FakeQueryClient();
         var queryIndexManager = new QueryIndexManager(queryClient, new Mock<ILogger<QueryIndexManager>>().Object,
-            new Redactor(new TypedRedactor(RedactionLevel.None)));
+            new Redactor(RedactionLevel.None));
 
         var options = new ClusterOptions();
         var bucket = new FakeBucket(bucketName, options);
@@ -84,7 +84,7 @@ public class CollectionQueryIndexManagerTests
         }
 
         public DateTime? LastActivity { get; }
-        public Task<IQueryResult<T>> QueryAsync<T>(string statement, QueryOptions options)
+        public Task<IQueryResult<T>> QueryAsync<T>(string statement, QueryOptions options, IRequest? request = null)
         {
             options.Statement("SELECT 1;");
             LastStatement = statement;
@@ -111,7 +111,7 @@ public class CollectionQueryIndexManagerTests
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = new CancellationToken())
         {
-            return _rows.ToAsyncEnumerable().GetAsyncEnumerator();
+            return _rows.ToAsyncEnumerable().GetAsyncEnumerator(cancellationToken);
         }
         public RetryReason RetryReason { get; }
         public IAsyncEnumerable<T> Rows => this;

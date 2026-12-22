@@ -6,7 +6,6 @@ using System.Threading.Tasks;
 using Couchbase.Core;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.Diagnostics.Metrics;
-using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.Retry.Search;
@@ -25,7 +24,7 @@ namespace Couchbase.UnitTests.Management
         [Fact]
         public void When_NotConnected_SearchIndexManager_Throws_NodeUnavailableException()
         {
-            var clusterContext = new ClusterContext();
+            var clusterContext = new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password"));
             var serviceUriProvider = new ServiceUriProvider(clusterContext);
             Assert.Throws<ServiceNotAvailableException>(() => serviceUriProvider.GetRandomSearchUri());
         }
@@ -61,13 +60,13 @@ namespace Couchbase.UnitTests.Management
                 .Setup(m => m.GetRandomSearchUri())
                 .Returns(new Uri("http://localhost:8094"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomSearchNode())
+                .Setup(m => m.GetRandomSearchNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var client = new SearchClient(httpClientFactory, mockServiceUriProvider.Object,
-                new Mock<ILogger<SearchClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                new Mock<ILogger<SearchClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
-            await client.QueryAsync(indexName, new FtsSearchRequest{Index = indexName, Options = new SearchOptions()}, null, null, CancellationToken.None).ConfigureAwait(false);
+            await client.QueryAsync(indexName, new FtsSearchRequest{Index = indexName, Options = new SearchOptions()}, null, null, CancellationToken.None);
         }
     }
 }

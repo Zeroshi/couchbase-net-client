@@ -1,7 +1,6 @@
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Configuration.Server;
-using Couchbase.Management.Buckets;
 
 #nullable enable
 
@@ -28,6 +27,38 @@ namespace Couchbase.Core.DI
         /// <param name="cancellationToken">Cancellation token.</param>
         /// <returns>The <seealso cref="IClusterNode"/> type.</returns>
         Task<IClusterNode> CreateAndConnectAsync(HostEndpointWithPort endPoint, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Creates a cluster node, a node with no bucket, and returns it at once. The node starts its first connect in
+        /// the background, and its pool keeps trying until the node is disposed. A node with no KV service starts none.
+        /// </summary>
+        /// <param name="endPoint"><see cref="HostEndpointWithPort"/> of the node.</param>
+        /// <param name="nodeAdapter">The entry of the node in the cluster map.</param>
+        /// <returns>The <seealso cref="IClusterNode"/> type.</returns>
+        IClusterNode CreateClusterNode(HostEndpointWithPort endPoint, NodeAdapter nodeAdapter);
+
+        /// <summary>
+        /// Create and connect to a <see cref="IClusterNode"/> that serves one bucket for life.
+        /// Each of its connections selects the bucket when it opens.
+        /// </summary>
+        /// <param name="endPoint"><see cref="HostEndpointWithPort"/> of the node.</param>
+        /// <param name="nodeAdapter"></param>
+        /// <param name="bucketName">The bucket the node serves.</param>
+        /// <param name="cancellationToken">Cancellation token.</param>
+        /// <returns>The <seealso cref="IClusterNode"/> type.</returns>
+        Task<IClusterNode> CreateAndConnectAsync(HostEndpointWithPort endPoint, NodeAdapter? nodeAdapter, string bucketName,
+            CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Creates a node that serves the bucket of <paramref name="owner"/> for life, and returns it at once. The owner
+        /// is set before the node starts its first connect in the background. Each connection selects the bucket when it
+        /// opens, and the pool keeps trying until the node is disposed.
+        /// </summary>
+        /// <param name="endPoint"><see cref="HostEndpointWithPort"/> of the node.</param>
+        /// <param name="nodeAdapter">The entry of the node in the bucket map.</param>
+        /// <param name="owner">The bucket the node serves.</param>
+        /// <returns>The <seealso cref="IClusterNode"/> type.</returns>
+        IClusterNode CreateBucketNode(HostEndpointWithPort endPoint, NodeAdapter nodeAdapter, IBucket owner);
     }
 }
 

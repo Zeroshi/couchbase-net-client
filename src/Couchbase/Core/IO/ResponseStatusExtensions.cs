@@ -4,6 +4,7 @@ using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.Core.IO.Converters;
 using Couchbase.Core.IO.Operations;
+using Couchbase.Core.Logging;
 using Couchbase.Core.RateLimiting;
 using Couchbase.Core.Retry;
 using Couchbase.Core.Utils;
@@ -76,23 +77,25 @@ namespace Couchbase.Core.IO
             }
         }
 
-        public static Exception CreateException(this ResponseStatus status, IOperation op, IBucket bucket) => CreateException(status, op, bucket.Name);
+        public static Exception CreateException(this ResponseStatus status, IOperation op, IBucket bucket,
+            Redactor redactor) => CreateException(status, op, bucket.Name, redactor);
 
-        public static Exception CreateException(this ResponseStatus status, IOperation op, string bucketName)
+        public static Exception CreateException(this ResponseStatus status, IOperation op, string bucketName,
+            Redactor redactor)
         {
             var ctx = new KeyValueErrorContext
             {
-                BucketName = bucketName,
+                BucketName = redactor.MetaDataString(bucketName),
                 ClientContextId = op.Opaque.ToStringInvariant(),
-                DocumentKey = op.Key,
+                DocumentKey = redactor.OperationKeyString(op),
                 Cas = op.Cas,
-                CollectionName = op.CName,
-                ScopeName = op.SName,
+                CollectionName = redactor.MetaDataString(op.CName),
+                ScopeName = redactor.MetaDataString(op.SName),
                 Message = op.LastErrorCode?.ToString(),
                 Status = status,
                 OpCode = op.OpCode,
-                DispatchedFrom = op.LastDispatchedFrom,
-                DispatchedTo = op.LastDispatchedTo,
+                DispatchedFrom = redactor.SystemDataString(op.LastDispatchedFrom),
+                DispatchedTo = redactor.SystemDataString(op.LastDispatchedTo),
                 RetryReasons = op.RetryReasons
             };
 
@@ -105,7 +108,9 @@ namespace Couchbase.Core.IO
                 case ResponseStatus.DocumentNotLocked:
                     return new DocumentNotLockedException { Context = ctx };
                 case ResponseStatus.KeyNotFound:
-                    return new DocumentNotFoundException {Context = ctx};
+                    return op.ReplicaStrategy != null
+                        ? new DocumentNotFoundOnReplicaException {Context = ctx}
+                        : new DocumentNotFoundException {Context = ctx};
                 case ResponseStatus.KeyExists:
                     var isMutateInWithoutCas = op.OpCode == OpCode.SubMultiMutation && op.Cas == 0;
                     if (op.OpCode == OpCode.Add || isMutateInWithoutCas)
@@ -143,10 +148,15 @@ namespace Couchbase.Core.IO
                 case ResponseStatus.Eaccess:
                 case ResponseStatus.AuthenticationError:
                 case ResponseStatus.AuthenticationContinue: //likely remove
-                case ResponseStatus.AuthStale:
                     return new AuthenticationFailureException("Either the bucket is not present, " +
                         "the user does not have the right privileges to access it, " +
                         "or the bucket is hibernated: " + status.ToString())
+                    { Context = ctx };
+                case ResponseStatus.AuthStale:
+                    return new CouchbaseException(
+                        "The authentication context is stale (AUTH_STALE). " +
+                        "This occurs when credentials have expired. " +
+                        "If you're using JWT auth, consider calling cluster.Authenticator() with a fresh token.")
                     { Context = ctx };
                 case ResponseStatus.VBucketBelongsToAnotherServer:
                     return new NotMyVBucketException { Context = ctx };
@@ -222,7 +232,7 @@ namespace Couchbase.Core.IO
             }
         }
 
-        private static SubDocException SubDocPathException(KeyValueErrorContext ctx, IOperation op)
+        private static CouchbaseException SubDocPathException(KeyValueErrorContext ctx, IOperation op)
         {
             byte index;
             ResponseStatus subdocErrorStatus;
@@ -230,6 +240,18 @@ namespace Couchbase.Core.IO
             {
                 index = subdocStatusBody.Memory.Span[0];
                 subdocErrorStatus = (ResponseStatus)ByteConverter.ToUInt16(subdocStatusBody.Memory.Span.Slice(1));
+            }
+
+            // A few sub-document statuses surface as non-SubDocException error types.
+            switch (subdocErrorStatus)
+            {
+                case ResponseStatus.SubDocCannotInsert:
+                    // e.g. a counter increment/decrement whose result would fall outside the valid range.
+                    return new ValueInvalidException { Context = ctx };
+                case ResponseStatus.SubDocDeltaRange:
+                    return new DeltaInvalidException { Context = ctx };
+                case ResponseStatus.SubDocNumRange:
+                    return new NumberTooBigException { Context = ctx };
             }
 
             SubDocException ex = subdocErrorStatus switch

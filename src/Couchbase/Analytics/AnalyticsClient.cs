@@ -1,11 +1,15 @@
 using System;
+using Couchbase.Core.Diagnostics.PeriodicStats;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Threading.Tasks;
 using Couchbase.Core;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
@@ -13,7 +17,9 @@ using Couchbase.Core.Exceptions.Analytics;
 using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Logging;
+using Couchbase.Core.Retry;
 using Couchbase.Core.Utils;
+using Couchbase.Utils;
 using Microsoft.Extensions.Logging;
 
 #nullable enable
@@ -22,6 +28,9 @@ namespace Couchbase.Analytics
 {
     internal class AnalyticsClient : HttpServiceBase, IAnalyticsClient
     {
+        /// <inheritdoc />
+        protected override StatsService StatsService => StatsService.Analytics;
+
         internal const string AnalyticsRequiresUnreferencedMembersWarning =
             "Couchbase Analytics might require types that cannot be statically analyzed. Make sure all required types are preserved.";
         internal const string AnalyticsRequiresDynamicCodeWarning =
@@ -31,7 +40,7 @@ namespace Couchbase.Analytics
         private readonly ITypeSerializer _typeSerializer;
         private readonly ILogger<AnalyticsClient> _logger;
         private readonly IRequestTracer _tracer;
-        private readonly IAppTelemetryCollector _appTelemetryCollector;
+        private readonly Redactor _redactor;
         internal const string AnalyticsPriorityHeaderName = "Analytics-Priority";
 
         [RequiresUnreferencedCode(AnalyticsRequiresUnreferencedMembersWarning)]
@@ -42,14 +51,14 @@ namespace Couchbase.Analytics
             ITypeSerializer typeSerializer,
             ILogger<AnalyticsClient> logger,
             IRequestTracer tracer,
-            IAppTelemetryCollector appTelemetryCollector)
+            Redactor redactor)
             : base(httpClientFactory)
         {
             _serviceUriProvider = serviceUriProvider ?? throw new ArgumentNullException(nameof(serviceUriProvider));
             _typeSerializer = typeSerializer ?? throw new ArgumentNullException(nameof(typeSerializer));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
             _tracer = tracer;
-            _appTelemetryCollector = appTelemetryCollector;
         }
 
         /// <inheritdoc />
@@ -59,17 +68,46 @@ namespace Couchbase.Analytics
             Justification = "This type may not be constructed without encountering a warning.")]
         [UnconditionalSuppressMessage("AOT", "IL3051",
             Justification = "This type may not be constructed without encountering a warning.")]
-        public async Task<IAnalyticsResult<T>> QueryAsync<T>(string statement, AnalyticsOptions options)
+        public async Task<IAnalyticsResult<T>> QueryAsync<T>(string statement, AnalyticsOptions options, IRequest? request = null)
+        {
+            AnalyticsResultBase<T> result;
+            try
+            {
+                result = await SendQueryAsync<T>(statement, options, request).ConfigureAwait(false);
+            }
+            catch (Exception e) when (request is null)
+            {
+                // Index management does not use the retry orchestrator, which counts the other errors (RFC 0087).
+                HttpClientFactory.RecordError(StatsService, e.GetType());
+                throw;
+            }
+
+            if (result.RetryReason == RetryReason.NoRetry)
+            {
+                // An error in the rows is thrown while the application reads them, so count it then.
+                result.Stats = RowErrorStats;
+            }
+            else if (request is null)
+            {
+                // Nothing retries it, so this attempt is the failure.
+                HttpClientFactory.RecordError(StatsService, (result.NoRetryException ?? new CouchbaseException()).GetType());
+            }
+
+            return result;
+        }
+
+        private async Task<AnalyticsResultBase<T>> SendQueryAsync<T>(string statement, AnalyticsOptions options, IRequest? request)
         {
             using var rootSpan = RootSpan(OuterRequestSpans.ServiceSpan.AnalyticsQuery, options)
                 .WithOperationId(options)
                 .WithLocalAddress();
 
-            // try get Analytics node
-            var analyticsNode = _serviceUriProvider.GetRandomAnalyticsNode();
+            // try get Analytics node, excluding nodes that failed on prior retries
+            var requestBase = request as RequestBase;
+            var analyticsNode = _serviceUriProvider.GetRandomAnalyticsNode(requestBase?.ExcludedNodes);
             var analyticsUri = analyticsNode.AnalyticsUri;
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
-            TimeSpan? operationElapsed;
+            var requestStopwatch = LightweightStopwatch.StartNew();
+            TimeSpan operationElapsed;
 
             rootSpan.WithRemoteAddress(analyticsUri);
 
@@ -85,25 +123,39 @@ namespace Couchbase.Analytics
             {
                 try
                 {
-                    var request = new HttpRequestMessage(HttpMethod.Post, analyticsUri)
+                    var httpRequestMessage = new HttpRequestMessage(HttpMethod.Post, analyticsUri)
                     {
                         Content = content
                     };
+                    HttpRequestPhases.Attach(httpRequestMessage, requestBase?.Phases);
 
                     if (options.PriorityValue != 0)
                     {
-                        request.Headers.Add(AnalyticsPriorityHeaderName, new[] {options.PriorityValue.ToStringInvariant()});
+                        httpRequestMessage.Headers.Add(AnalyticsPriorityHeaderName, [
+                            options.PriorityValue.ToStringInvariant()
+                        ]);
                     }
 
                     encodingSpan.Dispose();
                     using var dispatchSpan = rootSpan.DispatchSpan(options);
                     var httpClient = CreateHttpClient(options.TimeoutValue);
+                    // Set once the result owns the response and the HttpClient, so that a throw disposes them all.
+                    AnalyticsResultBase<T>? owner = null;
                     try
                     {
-                        requestStopwatch?.Restart();
-                        var response = await httpClient.SendAsync(request, HttpClientFactory.DefaultCompletionOption, options.Token)
+                        requestStopwatch.Restart();
+                        var response = await httpClient.SendAsync(httpRequestMessage, HttpClientFactory.DefaultCompletionOption, options.Token)
                             .ConfigureAwait(false);
-                        operationElapsed = requestStopwatch?.Elapsed;
+                        operationElapsed = requestStopwatch.Elapsed;
+
+                        MetricTracker.AppTelemetry.TrackOperation(
+                            operationElapsed,
+                            analyticsNode.NodesAdapter?.CanonicalHostname,
+                            analyticsNode.NodesAdapter?.AlternateHostname,
+                            analyticsNode.NodeUuid,
+                            AppTelemetryServiceType.Analytics,
+                            AppTelemetryCounterType.Total);
+
                         dispatchSpan.Dispose();
 
                         var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
@@ -123,37 +175,37 @@ namespace Couchbase.Analytics
                             };
                         }
 
+                        owner = result;
                         await result.InitializeAsync(options.Token).ConfigureAwait(false);
 
-                        if (response.StatusCode != HttpStatusCode.OK)
+                        var statusCode = response.StatusCode;
+                        AnalyticsErrorContext CreateErrorContext() => new()
                         {
-                            var context = new AnalyticsErrorContext
-                            {
-                                ClientContextId = options.ClientContextIdValue,
-                                HttpStatus = response.StatusCode,
-                                Statement = statement,
-                                Parameters = options.GetParametersAsJson(),
-                                Errors = result.Errors
-                            };
+                            ClientContextId = options.ClientContextIdValue,
+                            HttpStatus = statusCode,
+                            Statement = _redactor.UserDataString(statement),
+                            Parameters = _redactor.UserDataString(options.GetParametersAsJson()),
+                            Errors = result.Errors
+                        };
+
+                        // An HTTP 200 can carry errors too. A streamed response usually sends them after the rows,
+                        // so the result throws them when the application has read the rows.
+                        if (statusCode != HttpStatusCode.OK || result.Errors.Count > 0)
+                        {
+                            var context = CreateErrorContext();
 
                             if (result.ShouldRetry())
                             {
-                                result.NoRetryException = CreateExceptionForError(result, context, true);
+                                result.NoRetryException = CreateExceptionForError(result, context);
                                 UpdateLastActivity();
                                 return result;
                             }
 
-                            CouchbaseException? ex = CreateExceptionForError(result, context, false);
-                            if (ex != null) { throw ex; }
+                            // RFC 0058: a failure that maps to no specific error is still a CouchbaseException.
+                            throw CreateExceptionForError(result, context);
                         }
 
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            analyticsNode.NodesAdapter.CanonicalHostname,
-                            analyticsNode.NodesAdapter.AlternateHostname,
-                            analyticsNode.NodeUuid,
-                            AppTelemetryServiceType.Analytics,
-                            AppTelemetryCounterType.Total);
+                        result.ErrorContextFactory = CreateErrorContext;
                     }
                     catch
                     {
@@ -161,20 +213,30 @@ namespace Couchbase.Analytics
                         // disposes of the returned IAnalyticsResult. HttpClient is not simply disposed in every case because doing so
                         // causes exceptions in .NET 4 when using HttpCompletionOption.ResponseHeadersRead because it closes the socket
                         // before the body is fully read.
-                        httpClient.Dispose();
+                        // The caller does not get a result to dispose when this throws, so dispose it here: its reader and
+                        // response stream, and the HttpClient that it owns.
+                        if (owner is not null)
+                        {
+                            owner.Dispose();
+                        }
+                        else
+                        {
+                            httpClient.Dispose();
+                        }
+
                         throw;
                     }
                 }
                 catch (OperationCanceledException e)
                 {
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
                     //treat as an orphaned response
                     rootSpan.LogOrphaned();
 
-                    _appTelemetryCollector.IncrementMetrics(
+                    MetricTracker.AppTelemetry.TrackOperation(
                         operationElapsed,
-                        analyticsNode.NodesAdapter.CanonicalHostname,
-                        analyticsNode.NodesAdapter.AlternateHostname,
+                        analyticsNode.NodesAdapter?.CanonicalHostname,
+                        analyticsNode.NodesAdapter?.AlternateHostname,
                         analyticsNode.NodeUuid,
                         AppTelemetryServiceType.Analytics,
                         AppTelemetryCounterType.TimedOut);
@@ -182,8 +244,8 @@ namespace Couchbase.Analytics
                     var context = new AnalyticsErrorContext
                     {
                         ClientContextId = options.ClientContextIdValue,
-                        Statement = statement,
-                        Parameters = options.GetParametersAsJson()
+                        Statement = _redactor.UserDataString(statement),
+                        Parameters = _redactor.UserDataString(options.GetParametersAsJson())
                     };
 
                     _logger.LogDebug(LoggingEvents.AnalyticsEvent, e, "Analytics request timeout.");
@@ -202,14 +264,14 @@ namespace Couchbase.Analytics
                 }
                 catch (HttpRequestException e)
                 {
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
                     //treat as an orphaned response
                     rootSpan.LogOrphaned();
 
-                    _appTelemetryCollector.IncrementMetrics(
+                    MetricTracker.AppTelemetry.TrackOperation(
                         operationElapsed,
-                        analyticsNode.NodesAdapter.CanonicalHostname,
-                        analyticsNode.NodesAdapter.AlternateHostname,
+                        analyticsNode.NodesAdapter?.CanonicalHostname,
+                        analyticsNode.NodesAdapter?.AlternateHostname,
                         analyticsNode.NodeUuid,
                         AppTelemetryServiceType.Analytics,
                         AppTelemetryCounterType.Canceled);
@@ -217,9 +279,28 @@ namespace Couchbase.Analytics
                     var context = new AnalyticsErrorContext
                     {
                         ClientContextId = options.ClientContextIdValue,
-                        Statement = statement,
-                        Parameters = options.GetParametersAsJson()
+                        Statement = _redactor.UserDataString(statement),
+                        Parameters = _redactor.UserDataString(options.GetParametersAsJson())
                     };
+
+                    // Retriable transport error → exclude this node and let the orchestrator re-dispatch
+                    if (e.TryExcludeFailedNode(options.ReadonlyValue, requestBase, analyticsUri))
+                    {
+                        _logger.LogDebug(LoggingEvents.AnalyticsEvent,
+                            "Analytics request hit a retriable transport error on node {endpoint}, will retry.",
+                            analyticsUri);
+
+                        // Synthetic result flagged for retry so the orchestrator re-dispatches to another node;
+                        // NoRetryException is surfaced only if the retry strategy decides not to retry.
+                        result = new BlockAnalyticsResult<T>(Stream.Null, _typeSerializer);
+                        result.RetryReason = RetryReason.ServiceNotAvailable;
+                        result.NoRetryException = new RequestCanceledException("The query was canceled.", e)
+                        {
+                            Context = context
+                        };
+                        UpdateLastActivity();
+                        return result;
+                    }
 
                     _logger.LogDebug(LoggingEvents.AnalyticsEvent, e, "Analytics request cancelled.");
                     throw new RequestCanceledException("The query was canceled.", e)
@@ -239,10 +320,11 @@ namespace Couchbase.Analytics
         /// <typeparam name="T">Result type</typeparam>
         /// <param name="result">Result</param>
         /// <param name="context">Error context</param>
-        /// <param name="couchbaseExceptionFallback">Flag on whether a fallback CouchbaseException should be created</param>
-        /// <returns>Nullable Exception</returns>
-        private CouchbaseException? CreateExceptionForError<T>(AnalyticsResultBase<T> result, AnalyticsErrorContext context, bool couchbaseExceptionFallback)
+        /// <returns>The exception to throw: a <see cref="CouchbaseException"/> when no specific error maps.</returns>
+        internal static CouchbaseException CreateExceptionForError<T>(AnalyticsResultBase<T> result, AnalyticsErrorContext context)
         {
+            // An HTTP error response with this code throws in ShouldRetry; this is for one in an HTTP 200 response.
+            if (result.Timeout()) return new AmbiguousTimeoutException("Analytics query timed out.", context);
             if (result.LinkNotFound()) return new LinkNotFoundException(context);
             if (result.DataverseExists()) return new DataverseExistsException(context);
             if (result.DatasetExists()) return new DatasetExistsException();
@@ -257,14 +339,10 @@ namespace Couchbase.Analytics
             if (result.ParsingFailure()) return new ParsingFailureException(context);
             if (result.CompilationFailure()) return new CompilationFailureException(context);
 
-            if (couchbaseExceptionFallback)
-            {
-                return new CouchbaseException(context);
-            }
-            else
-            {
-                return null;
-            }
+            // RFC 58: an HTTP 400 that no error code above maps is an invalid argument.
+            if (context.HttpStatus == HttpStatusCode.BadRequest) return new InvalidArgumentException(context);
+
+            return new CouchbaseException(context);
         }
 
         #region tracing

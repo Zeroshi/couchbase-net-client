@@ -11,9 +11,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
-using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
-using OpenTelemetry.Trace;
 using Xunit;
 
 namespace Couchbase.Extensions.OpenTelemetry.IntegrationTests
@@ -22,16 +20,14 @@ namespace Couchbase.Extensions.OpenTelemetry.IntegrationTests
     {
         private readonly TestSettings _settings;
         private bool _bucketOpened;
-        private readonly TracerProvider _tracerProvider;
-        private readonly MeterProvider _meterProvider;
 
         public ClusterOptions ClusterOptions { get; }
 
-        public ICluster Cluster { get; private set; }
+        private ICluster Cluster { get; set; }
 
-        public List<Activity> exportedItems { get; set; }
+        public List<Activity> ExportedItems { get; set; }
 
-        public BaseClusterFixture()
+        protected BaseClusterFixture()
         {
             _settings = GetSettings();
             ClusterOptions = GetClusterOptions();
@@ -44,13 +40,13 @@ namespace Couchbase.Extensions.OpenTelemetry.IntegrationTests
                 return Cluster;
             }
 
-            await GetDefaultBucket().ConfigureAwait(false);
+            await GetDefaultBucket();
             return Cluster;
         }
 
-        public virtual async Task<IBucket> GetDefaultBucket()
+        protected virtual async Task<IBucket> GetDefaultBucket()
         {
-            var bucket = await Cluster.BucketAsync(_settings.BucketName).ConfigureAwait(false);
+            var bucket = await Cluster.BucketAsync(_settings.BucketName);
 
             _bucketOpened = true;
 
@@ -59,11 +55,11 @@ namespace Couchbase.Extensions.OpenTelemetry.IntegrationTests
 
         public async Task<ICouchbaseCollection> GetDefaultCollectionAsync()
         {
-            var bucket = await GetDefaultBucket().ConfigureAwait(false);
+            var bucket = await GetDefaultBucket();
             return await bucket.DefaultCollectionAsync();
         }
 
-        public static TestSettings GetSettings()
+        private static TestSettings GetSettings()
         {
             return new ConfigurationBuilder()
                 .AddJsonFile("config.json")
@@ -106,7 +102,7 @@ namespace Couchbase.Extensions.OpenTelemetry.IntegrationTests
             Cluster = await Couchbase.Cluster.ConnectAsync(
                     _settings.ConnectionString,
                     GetClusterOptions())
-                .ConfigureAwait(false);
+                ;
         }
 
         public virtual Task DisposeAsync()

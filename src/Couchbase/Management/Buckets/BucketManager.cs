@@ -1,15 +1,16 @@
 using System;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
-using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
+using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.Logging;
@@ -25,17 +26,20 @@ namespace Couchbase.Management.Buckets
         private readonly IServiceUriProvider _serviceUriProvider;
         private readonly ICouchbaseHttpClientFactory _httpClientFactory;
         private readonly ILogger<BucketManager> _logger;
-        private readonly IRedactor _redactor;
-        private readonly IAppTelemetryCollector _appTelemetryCollector;
+        private readonly Redactor _redactor;
+        private readonly IRequestTracer _tracer;
 
-        public BucketManager(IServiceUriProvider serviceUriProvider, ICouchbaseHttpClientFactory httpClientFactory,
-            ILogger<BucketManager> logger, IRedactor redactor, IAppTelemetryCollector appTelemetryCollector)
+        public BucketManager(IServiceUriProvider serviceUriProvider,
+            ICouchbaseHttpClientFactory httpClientFactory,
+            Redactor redactor,
+            ILogger<BucketManager> logger,
+            IRequestTracer? tracer = null)
         {
             _serviceUriProvider = serviceUriProvider ?? throw new ArgumentNullException(nameof(serviceUriProvider));
             _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
-            _appTelemetryCollector = appTelemetryCollector ?? throw new ArgumentNullException(nameof(appTelemetryCollector));
+            _tracer = tracer ?? NoopRequestTracer.Instance;
         }
 
         private (IClusterNode, Uri) GetUri(string? bucketName = null)
@@ -59,33 +63,42 @@ namespace Couchbase.Management.Buckets
             options ??= new CreateBucketOptions();
             var (mgmtNode, uri) = GetUri();
 
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Bucket.CreateBucket, options.RequestSpanValue)
+                .WithCommonTags()
+                .WithRemoteAddress(uri);
+
             _logger.LogInformation("Attempting to create bucket with name {settings.Name} - {uri}",
                 _redactor.MetaData(settings.Name), _redactor.SystemData(uri));
 
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Bucket.CreateBucket,
+                rootSpan,
+                settings.Name);
             try
             {
                 // create bucket
                 var content = new FormUrlEncodedContent(settings!.ToFormValues());
-                using var httpClient = _httpClientFactory.Create();
-                requestStopwatch?.Restart();
+                using var httpClient = _httpClientFactory.Create(StatsService.Management);
+                requestStopwatch.Restart();
                 var result = await httpClient.PostAsync(uri, content, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
-                operationElapsed = requestStopwatch?.Elapsed;
+                operationElapsed = requestStopwatch.Elapsed;
+
+                MetricTracker.AppTelemetry.TrackOperation(
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid,
+                    AppTelemetryServiceType.Management,
+                    AppTelemetryCounterType.Total);
 
                 if (result.IsSuccessStatusCode)
                 {
-                    _appTelemetryCollector.IncrementMetrics(
-                        operationElapsed,
-                        mgmtNode.NodesAdapter.CanonicalHostname,
-                        mgmtNode.NodesAdapter.AlternateHostname,
-                        mgmtNode.NodeUuid,
-                        AppTelemetryServiceType.Management,
-                        AppTelemetryCounterType.Total);
-
+                    rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                     return;
                 }
 
@@ -94,7 +107,7 @@ namespace Couchbase.Management.Buckets
                 {
                     HttpStatus  = result.StatusCode,
                     Message = body,
-                    Statement = uri.ToString()
+                    Statement = _redactor.SystemDataString(uri.ToString())
                 };
 
                 //Throw specific exception if a rate limiting exception is thrown.
@@ -105,27 +118,47 @@ namespace Couchbase.Management.Buckets
                     if (body.IndexOf("Bucket with given name already exists",
                         StringComparison.InvariantCultureIgnoreCase) >= 0)
                     {
-                        throw new BucketExistsException(settings.Name);
-                    }
+                        var ex = new BucketExistsException(settings.Name);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Error);
 
-                    throw new InvalidArgumentException() { Context = ctx };
+                        throw ex;
+                    }
                 }
 
                 //Throw any other error cases
                 result.ThrowOnError(ctx);
+
+                // fallback for things not caught above
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
             }
-            catch (BucketExistsException)
+            catch (BucketExistsException buc)
             {
+                _httpClientFactory.RecordError(StatsService.Management, buc, options.TokenValue, readOnly: false);
+                tracker.SetError(buc);
                 _logger.LogError("Failed to create bucket with name {settings.Name} because it already exists",
                     _redactor.MetaData(settings.Name));
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 throw;
             }
             catch (Exception exception)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
+                _httpClientFactory.RecordError(StatsService.Management, exception, options.TokenValue, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to create bucket with name {settings.Name} - {uri}",
                     _redactor.MetaData(settings.Name), _redactor.SystemData(uri));
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Management, exception, options.TimeoutValue, operationElapsed, mgmtNode.NodesAdapter.CanonicalHostname, mgmtNode.NodesAdapter.AlternateHostname, mgmtNode.NodeUuid);
+
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Management,
+                    exception,
+                    options.TimeoutValue,
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -134,33 +167,43 @@ namespace Couchbase.Management.Buckets
         {
             options ??= new UpdateBucketOptions();
             var (mgmtNode, uri) = GetUri(settings.Name);
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Bucket.UpdateBucket, options.RequestSpanValue)
+                .WithCommonTags()
+                .WithRemoteAddress(uri);
+
             _logger.LogInformation("Attempting to upsert bucket with name {settings.Name} - {uri}",
                 _redactor.MetaData(settings.Name), _redactor.SystemData(uri));
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Bucket.UpdateBucket,
+                rootSpan,
+                settings.Name);
+
             try
             {
                 // upsert bucket
-                var content = new FormUrlEncodedContent(settings!.ToFormValues());
-                using var httpClient = _httpClientFactory.Create();
-                requestStopwatch?.Restart();
+                var content = new FormUrlEncodedContent(settings!.ToFormValues(isUpdate: true));
+                using var httpClient = _httpClientFactory.Create(StatsService.Management);
+                requestStopwatch.Restart();
                 var result = await httpClient.PostAsync(uri, content, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
-                operationElapsed = requestStopwatch?.Elapsed;
+                operationElapsed = requestStopwatch.Elapsed;
+
+                MetricTracker.AppTelemetry.TrackOperation(
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid,
+                    AppTelemetryServiceType.Management,
+                    AppTelemetryCounterType.Total);
 
                 if (result.IsSuccessStatusCode)
                 {
-                    _appTelemetryCollector.IncrementMetrics(
-                        operationElapsed,
-                        mgmtNode.NodesAdapter.CanonicalHostname,
-                        mgmtNode.NodesAdapter.AlternateHostname,
-                        mgmtNode.NodeUuid,
-                        AppTelemetryServiceType.Management,
-                        AppTelemetryCounterType.Total);
-
-
+                    rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                     return;
                 }
 
@@ -169,7 +212,7 @@ namespace Couchbase.Management.Buckets
                 {
                     HttpStatus = result.StatusCode,
                     Message = body,
-                    Statement = uri.ToString()
+                    Statement = _redactor.SystemDataString(uri.ToString())
                 };
 
                 //Throw specific exception if a rate limiting exception is thrown.
@@ -177,13 +220,28 @@ namespace Couchbase.Management.Buckets
 
                 //Throw any other error cases
                 result.ThrowOnError(ctx);
+
+                // fallback for things not caught above
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
             }
             catch (Exception exception)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
+                _httpClientFactory.RecordError(StatsService.Management, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
+                operationElapsed = requestStopwatch.Elapsed;
                 _logger.LogError(exception, "Failed to upsert bucket with name {settings.Name} - {uri}",
                     _redactor.MetaData(settings.Name), _redactor.SystemData(uri));
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Management, exception, options.TimeoutValue, operationElapsed, mgmtNode.NodesAdapter.CanonicalHostname, mgmtNode.NodesAdapter.AlternateHostname, mgmtNode.NodeUuid);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Management,
+                    exception,
+                    options.TimeoutValue,
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid);
+
                 throw;
             }
         }
@@ -192,28 +250,39 @@ namespace Couchbase.Management.Buckets
         {
             options ??= new DropBucketOptions();
             var (mgmtNode, uri) = GetUri(bucketName);
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Bucket.DropBucket, options.RequestSpanValue)
+                .WithCommonTags()
+                .WithRemoteAddress(uri);
+
             _logger.LogInformation("Attempting to drop bucket with name {BucketName} - {Uri}", _redactor.MetaData(bucketName), _redactor.SystemData(uri));
 
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Bucket.DropBucket,
+                rootSpan,
+                bucketName);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
-                requestStopwatch?.Restart();
+                using var httpClient = _httpClientFactory.Create(StatsService.Management);
+                requestStopwatch.Restart();
                 var result = await httpClient.DeleteAsync(uri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
-                operationElapsed = requestStopwatch?.Elapsed;
+                operationElapsed = requestStopwatch.Elapsed;
+
+                MetricTracker.AppTelemetry.TrackOperation(
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid,
+                    AppTelemetryServiceType.Management,
+                    AppTelemetryCounterType.Total);
 
                 if (result.IsSuccessStatusCode)
                 {
-                    _appTelemetryCollector.IncrementMetrics(
-                        operationElapsed,
-                        mgmtNode.NodesAdapter.CanonicalHostname,
-                        mgmtNode.NodesAdapter.AlternateHostname,
-                        mgmtNode.NodeUuid,
-                        AppTelemetryServiceType.Management,
-                        AppTelemetryCounterType.Total);
+                    rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                     return;
                 }
 
@@ -221,7 +290,11 @@ namespace Couchbase.Management.Buckets
                 {
                     _logger.LogError("Unable to drop bucket with name {bucketName} because it does not exist",
                         _redactor.MetaData(bucketName));
-                    throw new BucketNotFoundException(bucketName);
+                    var ex = new BucketNotFoundException(bucketName);
+
+                    rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
+                    throw ex;
                 }
 
                 var body = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -229,7 +302,7 @@ namespace Couchbase.Management.Buckets
                 {
                     HttpStatus = result.StatusCode,
                     Message = body,
-                    Statement = uri.ToString()
+                    Statement = _redactor.SystemDataString(uri.ToString())
                 };
 
                 //Throw specific exception if a rate limiting exception is thrown.
@@ -237,13 +310,28 @@ namespace Couchbase.Management.Buckets
 
                 //Throw any other error cases
                 result.ThrowOnError(ctx);
+
+                // fallback for things not caught above
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
             }
             catch (Exception exception)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
+                _httpClientFactory.RecordError(StatsService.Management, exception, options.TokenValue, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to drop bucket with name {bucketName}",
                     _redactor.MetaData(bucketName));
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Management, exception, options.TimeoutValue, operationElapsed, mgmtNode.NodesAdapter.CanonicalHostname, mgmtNode.NodesAdapter.AlternateHostname, mgmtNode.NodeUuid);
+
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Management,
+                    exception, options.TimeoutValue,
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -254,31 +342,40 @@ namespace Couchbase.Management.Buckets
             var (mgmtNode, uri) = GetUri(bucketName);
             var builder = new UriBuilder(uri);
             builder.Path = Path.Combine(builder.Path, "controller/doFlush");
-
             uri = builder.Uri;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Bucket.FlushBucket, options.RequestSpanValue)
+                .WithCommonTags()
+                .WithRemoteAddress(uri);
 
             _logger.LogInformation("Attempting to flush bucket with name {BucketName} - {Uri}", _redactor.MetaData(bucketName), _redactor.SystemData(uri));
 
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Bucket.FlushBucket,
+                rootSpan,
+                bucketName);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
-                requestStopwatch?.Restart();
+                using var httpClient = _httpClientFactory.Create(StatsService.Management);
+                requestStopwatch.Restart();
                 var result = await httpClient.PostAsync(uri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
-                operationElapsed = requestStopwatch?.Elapsed;
+                operationElapsed = requestStopwatch.Elapsed;
+
+                MetricTracker.AppTelemetry.TrackOperation(
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid,
+                    AppTelemetryServiceType.Management,
+                    AppTelemetryCounterType.Total);
 
                 if (result.IsSuccessStatusCode)
                 {
-                    _appTelemetryCollector.IncrementMetrics(
-                        operationElapsed,
-                        mgmtNode.NodesAdapter.CanonicalHostname,
-                        mgmtNode.NodesAdapter.AlternateHostname,
-                        mgmtNode.NodeUuid,
-                        AppTelemetryServiceType.Management,
-                        AppTelemetryCounterType.Total);
+                    rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                     return;
                 }
 
@@ -287,20 +384,27 @@ namespace Couchbase.Management.Buckets
                 {
                     HttpStatus = result.StatusCode,
                     Message = body,
-                    Statement = uri.ToString()
+                    Statement = _redactor.SystemDataString(uri.ToString())
                 };
 
-                if (result.IsSuccessStatusCode) return;
                 switch (result.StatusCode)
                 {
                     case HttpStatusCode.NotFound:
-                        throw new BucketNotFoundException(bucketName);
+                    {
+                        var ex = new BucketNotFoundException(bucketName);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
+                        throw ex;
+                    }
                     case HttpStatusCode.BadRequest:
                     {
                         var json = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
                         if (json.IndexOf("Flush is disabled for the bucket", StringComparison.InvariantCultureIgnoreCase) >= 0)
                         {
-                            throw new BucketIsNotFlushableException(bucketName);
+                            var ex = new BucketIsNotFlushableException(bucketName);
+                            rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
+                            throw ex;
                         }
 
                         break;
@@ -312,25 +416,47 @@ namespace Couchbase.Management.Buckets
 
                 //Throw any other error cases
                 result.ThrowOnError(ctx);
+
+                // fallback
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
             }
-            catch (BucketNotFoundException)
+            catch (BucketNotFoundException buc)
             {
+                _httpClientFactory.RecordError(StatsService.Management, buc, options.TokenValue, readOnly: false);
+                tracker.SetError(buc);
                 _logger.LogError("Unable to flush bucket with name {bucketName} because it does not exist",
                     _redactor.MetaData(bucketName));
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 throw;
             }
-            catch (BucketIsNotFlushableException)
+            catch (BucketIsNotFlushableException buc)
             {
+                _httpClientFactory.RecordError(StatsService.Management, buc, options.TokenValue, readOnly: false);
+                tracker.SetError(buc);
                 _logger.LogError("Failed to flush bucket with name {bucketName} because it is not flushable",
                     _redactor.MetaData(bucketName));
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 throw;
             }
             catch (Exception exception)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
+                _httpClientFactory.RecordError(StatsService.Management, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
+                operationElapsed = requestStopwatch.Elapsed;
                 _logger.LogError(exception, "Failed to flush bucket with name {bucketName}",
                     _redactor.MetaData(bucketName));
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Management, exception, options.TimeoutValue, operationElapsed, mgmtNode.NodesAdapter.CanonicalHostname, mgmtNode.NodesAdapter.AlternateHostname, mgmtNode.NodeUuid);
+
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Management,
+                    exception,
+                    options.TimeoutValue,
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -339,18 +465,35 @@ namespace Couchbase.Management.Buckets
         {
             options ??= new GetAllBucketsOptions();
             var (mgmtNode, uri) = GetUri();
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Bucket.GetAllBuckets, options.RequestSpanValue)
+                .WithCommonTags()
+                .WithRemoteAddress(uri);
+
             _logger.LogInformation("Attempting to get all buckets - {uri}", _redactor.SystemData(uri));
 
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Bucket.GetAllBuckets,
+                rootSpan);
+
             try
             {
-                using var httpClient = _httpClientFactory.Create();
-                requestStopwatch?.Restart();
+                using var httpClient = _httpClientFactory.Create(StatsService.Management);
+                requestStopwatch.Restart();
                 var result = await httpClient.GetAsync(uri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
-                operationElapsed = requestStopwatch?.Elapsed;
+                operationElapsed = requestStopwatch.Elapsed;
+
+                MetricTracker.AppTelemetry.TrackOperation(
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid,
+                    AppTelemetryServiceType.Management,
+                    AppTelemetryCounterType.Total);
 
                 if (!result.IsSuccessStatusCode)
                 {
@@ -360,7 +503,7 @@ namespace Couchbase.Management.Buckets
                 {
                     HttpStatus = result.StatusCode,
                     Message = content,
-                    Statement = uri.ToString()
+                    Statement = _redactor.SystemDataString(uri.ToString())
                 };
 
                 //Throw specific exception if a rate limiting exception is thrown.
@@ -368,6 +511,8 @@ namespace Couchbase.Management.Buckets
 
                     //Throw any other error cases
                     result.ThrowOnError(ctx);
+
+                    rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 }
 
                 using var contentStream = await result.Content.ReadAsStreamAsync().ConfigureAwait(false);
@@ -375,13 +520,7 @@ namespace Couchbase.Management.Buckets
                     ManagementSerializerContext.Default.ListBucketSettings,
                     options.TokenValue).ConfigureAwait(false);
 
-                _appTelemetryCollector.IncrementMetrics(
-                    operationElapsed,
-                    mgmtNode.NodesAdapter.CanonicalHostname,
-                    mgmtNode.NodesAdapter.AlternateHostname,
-                    mgmtNode.NodeUuid,
-                    AppTelemetryServiceType.Management,
-                    AppTelemetryCounterType.Total);
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
 
                 return buckets!.ToDictionary(
                     p => p.Name,
@@ -389,9 +528,22 @@ namespace Couchbase.Management.Buckets
             }
             catch (Exception exception)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
+                _httpClientFactory.RecordError(StatsService.Management, exception, options.TokenValue, readOnly: true);
+                operationElapsed = requestStopwatch.Elapsed;
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to get all buckets - {uri}", _redactor.SystemData(uri));
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Management, exception, options.TimeoutValue, operationElapsed, mgmtNode.NodesAdapter.CanonicalHostname, mgmtNode.NodesAdapter.AlternateHostname, mgmtNode.NodeUuid);
+
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Management,
+                    exception,
+                    options.TimeoutValue,
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -401,47 +553,30 @@ namespace Couchbase.Management.Buckets
             if(bucketName == null) throw new ArgumentNullException(nameof(bucketName));
             options ??= new GetBucketOptions();
             var (mgmtNode, uri) = GetUri(bucketName);
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Bucket.GetBucket, options.RequestSpanValue)
+                .WithCommonTags()
+                .WithRemoteAddress(uri);
+
             _logger.LogInformation("Attempting to get bucket with name {bucketName} - {uri}",
                 _redactor.MetaData(bucketName), _redactor.SystemData(uri));
 
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Bucket.GetBucket,
+                rootSpan,
+                bucketName);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
-                requestStopwatch?.Restart();
+                using var httpClient = _httpClientFactory.Create(StatsService.Management);
+                requestStopwatch.Restart();
                 var result = await httpClient.GetAsync(uri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
-                operationElapsed = requestStopwatch?.Elapsed;
+                operationElapsed = requestStopwatch.Elapsed;
 
-                if (!result.IsSuccessStatusCode)
-                {
-                    var content = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
-
-                var ctx = new ManagementErrorContext
-                {
-                    HttpStatus = result.StatusCode,
-                    Message = content,
-                    Statement = uri.ToString()
-                };
-
-                if (result.StatusCode == HttpStatusCode.NotFound)
-                {
-                    throw new BucketNotFoundException(bucketName)
-                    {
-                        Context = ctx
-                    };
-                }
-
-                    //Throw specific exception if a rate limiting exception is thrown.
-                    result.ThrowIfRateLimitingError(content, ctx);
-
-                    //Throw any other error cases
-                    result.ThrowOnError(ctx);
-                }
-
-                _appTelemetryCollector.IncrementMetrics(
+                MetricTracker.AppTelemetry.TrackOperation(
                     operationElapsed,
                     mgmtNode.NodesAdapter.CanonicalHostname,
                     mgmtNode.NodesAdapter.AlternateHostname,
@@ -449,16 +584,62 @@ namespace Couchbase.Management.Buckets
                     AppTelemetryServiceType.Management,
                     AppTelemetryCounterType.Total);
 
+                if (!result.IsSuccessStatusCode)
+                {
+                    var content = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                    var ctx = new ManagementErrorContext
+                    {
+                        HttpStatus = result.StatusCode,
+                        Message = content,
+                        Statement = _redactor.SystemDataString(uri.ToString())
+                    };
+
+                    if (result.StatusCode == HttpStatusCode.NotFound)
+                    {
+                        var ex = new BucketNotFoundException(bucketName)
+                        {
+                            Context = ctx
+                        };
+                        rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
+                        throw ex;
+                    }
+
+                    //Throw specific exception if a rate limiting exception is thrown.
+                    result.ThrowIfRateLimitingError(content, ctx);
+
+                    //Throw any other error cases
+                    result.ThrowOnError(ctx);
+
+                    rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                }
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
+
                 using var contentStream = await result.Content.ReadAsStreamAsync().ConfigureAwait(false);
                 return (await JsonSerializer.DeserializeAsync(contentStream,
                     ManagementSerializerContext.Default.BucketSettings, options.TokenValue).ConfigureAwait(false))!;
             }
             catch (Exception exception)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _logger.LogError(exception, $"Failed to get bucket with name {bucketName} - {uri}",
+                _httpClientFactory.RecordError(StatsService.Management, exception, options.TokenValue, readOnly: true);
+                operationElapsed = requestStopwatch.Elapsed;
+                tracker.SetError(exception);
+                _logger.LogError(exception, "Failed to get bucket with name {bucketName} - {uri}",
                     _redactor.MetaData(bucketName), _redactor.SystemData(uri));
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Management, exception, options.TimeoutValue, operationElapsed, mgmtNode.NodesAdapter.CanonicalHostname, mgmtNode.NodesAdapter.AlternateHostname, mgmtNode.NodeUuid);
+
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Management,
+                    exception,
+                    options.TimeoutValue,
+                    operationElapsed,
+                    mgmtNode.NodesAdapter.CanonicalHostname,
+                    mgmtNode.NodesAdapter.AlternateHostname,
+                    mgmtNode.NodeUuid);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }

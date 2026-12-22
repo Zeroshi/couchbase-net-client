@@ -8,10 +8,11 @@ using Couchbase.Client.Transactions.Components;
 using Couchbase.Client.Transactions.DataModel;
 using Couchbase.Client.Transactions.LogUtil;
 using Couchbase.Client.Transactions.Support;
+using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.Core.IO.Operations;
 using Couchbase.Protostellar.KV.V1;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json.Linq;
+using System.Text.Json;
 using DurabilityLevel = Couchbase.KeyValue.DurabilityLevel;
 
 namespace Couchbase.Client.Transactions.DataAccess
@@ -65,29 +66,54 @@ namespace Couchbase.Client.Transactions.DataAccess
         }
 
         public override Task<AtrEntry?> FindEntryForTransaction(ICouchbaseCollection atrCollection, string atrId, string? attemptId = null)
-            => FindEntryForTransaction(atrCollection, atrId, attemptId ?? _attemptId, _overallContext?.Config?.KeyValueTimeout);
+            => FindEntryForTransaction(atrCollection, atrId, attemptId ?? _attemptId, _overallContext?.Config?.KeyValueTimeout, _logger);
 
         public static async Task<AtrEntry?> FindEntryForTransaction(
             ICouchbaseCollection atrCollection,
             string atrId,
             string attemptId,
-            TimeSpan? keyValueTimeout = null
+            TimeSpan? keyValueTimeout = null,
+            ILogger? logger = null
             )
         {
             _ = atrCollection ?? throw new ArgumentNullException(nameof(atrCollection));
             _ = atrId ?? throw new ArgumentNullException(nameof(atrId));
 
-            var lookupInResult = await atrCollection.LookupInAsync(atrId,
-                specs => specs.Get(TransactionFields.AtrFieldAttempts, isXattr: true),
-                opts => opts.Defaults(keyValueTimeout).AccessDeleted(true)).CAF();
+            ILookupInResult lookupInResult;
+            try
+            {
+                lookupInResult = await atrCollection.LookupInAsync(atrId,
+                    specs => specs.Get(TransactionFields.AtrFieldAttempts, isXattr: true),
+                    // Read the attempts xattr through the metadata (System.Text.Json) transcoder so it
+                    // deserializes into a JsonElement. Without this it uses the collection's default
+                    // serializer (Newtonsoft), which cannot produce a JsonElement and yields a default
+                    // (Undefined) one, breaking the lookup below.
+                    opts => opts.Defaults(keyValueTimeout).AccessDeleted(true).Transcoder(Transactions.MetadataTranscoder)).CAF();
+            }
+            catch (DocumentNotFoundException)
+            {
+                // A missing ATR document is treated the same as a missing entry (BF-CBD-3705): the
+                // ATR may have been deleted (e.g. its collection was dropped and recreated) and we
+                // cannot tell what state the transaction was in. Every caller already handles a
+                // missing entry as the spec requires for a missing ATR. Only a missing document
+                // qualifies: any other lookup failure, including an unknown collection, still fails
+                // as the spec requires. This matches ActiveTransactionRecord.findEntryForTransaction
+                // in Java.
+                logger?.LogWarning(
+                    "ATR document {atrId} in {atrCollection} not found; treating the entry for attempt {attemptId} as missing (BF-CBD-3705)",
+                    atrId, atrCollection.MakeKeyspace(), attemptId);
+                return null;
+            }
 
             if (!lookupInResult.Exists(0))
             {
                 return null;
             }
 
-            var asJson = lookupInResult.ContentAs<JObject>(0);
-            if (asJson?.TryGetValue(attemptId, out var entry) == true)
+            var asJson = lookupInResult.ContentAs<JsonElement>(0);
+            // Guard against a non-object/Undefined element: TryGetProperty throws on a default
+            // JsonElement (unlike the old null-safe JObject?.TryGetValue), so treat it as "not found".
+            if (asJson.ValueKind == JsonValueKind.Object && asJson.TryGetProperty(attemptId, out var entry))
             {
                 var atrEntry = AtrEntry.CreateFrom(entry);
                 if (atrEntry?.Cas == null && atrEntry?.State == default)
@@ -151,7 +177,7 @@ namespace Couchbase.Client.Transactions.DataAccess
                 MutateInSpec.Insert(_prefixedAtrFieldTransactionId,
                     _overallContext.TransactionId, createPath: true, isXattr: true),
                 MutateInSpec.Insert(_prefixedAtrFieldStatus,
-                            AttemptStates.PENDING.ToString(), isXattr: true),
+                            nameof(AttemptStates.PENDING), isXattr: true),
                 MutateInSpec.Insert(_prefixedAtrFieldStartTimestamp, MutationMacro.Cas),
                 MutateInSpec.Insert(_prefixedAtrFieldExpiresAfterMsecs, exp,
                             createPath: false, isXattr: true),
@@ -228,15 +254,12 @@ namespace Couchbase.Client.Transactions.DataAccess
             return refreshedStatus;
         }
 
-        private (JArray inserts, JArray replaces, JArray removes) SplitMutationsForStaging(IEnumerable<StagedMutation> stagedMutations)
+        private (DocRecord[] inserts, DocRecord[] replaces, DocRecord[] removes) SplitMutationsForStaging(IEnumerable<StagedMutation> stagedMutations)
         {
             var mutations = stagedMutations.ToList();
-            var stagedInserts = mutations.Where(sm => sm.Type == StagedMutationType.Insert);
-            var stagedReplaces = mutations.Where(sm => sm.Type == StagedMutationType.Replace);
-            var stagedRemoves = mutations.Where(sm => sm.Type == StagedMutationType.Remove);
-            var inserts = new JArray(stagedInserts.Select(sm => sm.ForAtr()));
-            var replaces = new JArray(stagedReplaces.Select(sm => sm.ForAtr()));
-            var removes = new JArray(stagedRemoves.Select(sm => sm.ForAtr()));
+            var inserts = mutations.Where(sm => sm.Type == StagedMutationType.Insert).Select(sm => sm.AsDocRecord()).ToArray();
+            var replaces = mutations.Where(sm => sm.Type == StagedMutationType.Replace).Select(sm => sm.AsDocRecord()).ToArray();
+            var removes = mutations.Where(sm => sm.Type == StagedMutationType.Remove).Select(sm => sm.AsDocRecord()).ToArray();
             return (inserts, replaces, removes);
         }
 

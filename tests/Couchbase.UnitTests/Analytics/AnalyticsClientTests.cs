@@ -7,14 +7,10 @@ using System.Threading.Tasks;
 using Couchbase.Analytics;
 using Couchbase.Core;
 using Couchbase.Core.Configuration.Server;
-using Couchbase.Core.Diagnostics.Metrics;
-using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.Analytics;
-using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.IO.Serializers;
-using Couchbase.Search;
 using Couchbase.UnitTests.Helpers;
 using Couchbase.UnitTests.Utils;
 using Microsoft.Extensions.Logging;
@@ -31,10 +27,14 @@ namespace Couchbase.UnitTests.Analytics
         [InlineData(typeof(NonStreamingSerializer))]
         public async Task TestSuccess(Type serializerType)
         {
+#if NET8_0_OR_GREATER
+            await using var response = ResourceHelper.ReadResourceAsStream(@"Documents\Analytics\good-request.json");
+#else
             using var response = ResourceHelper.ReadResourceAsStream(@"Documents\Analytics\good-request.json");
+#endif
 
             var buffer = new byte[response.Length];
-            response.Read(buffer, 0, buffer.Length);
+            await response.ReadExactlyAsync(buffer, 0, buffer.Length);
 
             var handlerMock = new Mock<HttpMessageHandler>();
             handlerMock.Protected().Setup<Task<HttpResponseMessage>>(
@@ -56,8 +56,13 @@ namespace Couchbase.UnitTests.Analytics
             nodeMock.Setup(n => n.AnalyticsUri)
                 .Returns(new Uri("http://localhost:8096"));
 
-            var nodeAdapterMock = new Mock<NodeAdapter>();
-            nodeAdapterMock.Object.CanonicalHostname = "localhost";
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
+                }
+            };
 
             nodeMock.Setup(n => n.NodesAdapter)
                 .Returns(nodeAdapterMock.Object);
@@ -67,12 +72,12 @@ namespace Couchbase.UnitTests.Analytics
                 .Setup(m => m.GetRandomAnalyticsUri())
                 .Returns(new Uri("http://localhost:8096"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomAnalyticsNode())
+                .Setup(m => m.GetRandomAnalyticsNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var serializer = (ITypeSerializer) Activator.CreateInstance(serializerType);
-            var client = new AnalyticsClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
-                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+            var client = new AnalyticsClient(httpClientFactory, mockServiceUriProvider.Object, serializer ?? throw new InvalidOperationException(),
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
             var result = await client.QueryAsync<dynamic>("SELECT * FROM `default`", new AnalyticsOptions());
 
@@ -107,8 +112,13 @@ namespace Couchbase.UnitTests.Analytics
             nodeMock.Setup(n => n.AnalyticsUri)
                 .Returns(new Uri("http://localhost:8096"));
 
-            var nodeAdapterMock = new Mock<NodeAdapter>();
-            nodeAdapterMock.Object.CanonicalHostname = "localhost";
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
+                }
+            };
 
             nodeMock.Setup(n => n.NodesAdapter)
                 .Returns(nodeAdapterMock.Object);
@@ -118,12 +128,12 @@ namespace Couchbase.UnitTests.Analytics
                 .Setup(m => m.GetRandomAnalyticsUri())
                 .Returns(new Uri("http://localhost:8096"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomAnalyticsNode())
+                .Setup(m => m.GetRandomAnalyticsNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var serializer = new DefaultSerializer();
             var client = new AnalyticsClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
-                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
             await client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions().Priority(priority));
         }
@@ -132,7 +142,7 @@ namespace Couchbase.UnitTests.Analytics
         public async Task QueryAsync_Sets_LastActivity()
         {
             var httpClient = new HttpClient(
-                FakeHttpMessageHandler.Create(request => new HttpResponseMessage(HttpStatusCode.OK)
+                FakeHttpMessageHandler.Create(_ => new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("{}")
                 })
@@ -143,8 +153,13 @@ namespace Couchbase.UnitTests.Analytics
             nodeMock.Setup(n => n.AnalyticsUri)
                 .Returns(new Uri("http://localhost:8096"));
 
-            var nodeAdapterMock = new Mock<NodeAdapter>();
-            nodeAdapterMock.Object.CanonicalHostname = "localhost";
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
+                }
+            };
 
             nodeMock.Setup(n => n.NodesAdapter)
                 .Returns(nodeAdapterMock.Object);
@@ -154,15 +169,15 @@ namespace Couchbase.UnitTests.Analytics
                 .Setup(m => m.GetRandomAnalyticsUri())
                 .Returns(new Uri("http://localhost:8096"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomAnalyticsNode())
+                .Setup(m => m.GetRandomAnalyticsNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var serializer = new DefaultSerializer();
             var client = new AnalyticsClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
-                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
             Assert.Null(client.LastActivity);
-            await client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions()).ConfigureAwait(false);
+            await client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions());
             Assert.NotNull(client.LastActivity);
         }
 
@@ -174,19 +189,21 @@ namespace Couchbase.UnitTests.Analytics
         [InlineData(24044, typeof(DatasetNotFoundException))]
         [InlineData(24045, typeof(DatasetNotFoundException))]
         [InlineData(24025, typeof(DatasetNotFoundException))]
-        [InlineData(23007, typeof(JobQueueFullException))]
         [InlineData(25000, typeof(InternalServerFailureException))]
         [InlineData(20000, typeof(AuthenticationFailureException))]
-        [InlineData(23000, typeof(TemporaryFailureException))]
         [InlineData(24000, typeof(ParsingFailureException))]
         [InlineData(24047, typeof(IndexNotFoundException))]
         [InlineData(24048, typeof(IndexExistsException))]//24044, 24045, 24025
+        [InlineData(24010, typeof(CompilationFailureException))]
         [InlineData(24500, typeof(CompilationFailureException))]
+        // RFC 58: an HTTP 400 with no more specific mapping is an invalid argument.
+        [InlineData(22000, typeof(InvalidArgumentException))]
+        [InlineData(21001, typeof(InvalidArgumentException))]
         public async Task ShouldThrowException(int errorCode, Type type)
         {
             var response = "{\"requestID\":\"eb8a8d08-9e25-4473-81f8-6565c51a43d9\",\"signature\":{\"*\": \"*\"},\"errors\":[{\"code\":XXXX,\"msg\":\"Some error\"}],\"status\": \"fatal\"}";
             var httpClient = new HttpClient(
-                FakeHttpMessageHandler.Create(request => new HttpResponseMessage(HttpStatusCode.BadRequest)
+                FakeHttpMessageHandler.Create(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
                 {
                     Content = new StringContent(response.Replace("XXXX", errorCode.ToString()))
                 })) ;
@@ -196,8 +213,13 @@ namespace Couchbase.UnitTests.Analytics
             nodeMock.Setup(n => n.AnalyticsUri)
                 .Returns(new Uri("http://localhost:8096"));
 
-            var nodeAdapterMock = new Mock<NodeAdapter>();
-            nodeAdapterMock.Object.CanonicalHostname = "localhost";
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
+                }
+            };
 
             nodeMock.Setup(n => n.NodesAdapter)
                 .Returns(nodeAdapterMock.Object);
@@ -207,31 +229,73 @@ namespace Couchbase.UnitTests.Analytics
                 .Setup(m => m.GetRandomAnalyticsUri())
                 .Returns(new Uri("http://localhost:8096"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomAnalyticsNode())
+                .Setup(m => m.GetRandomAnalyticsNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var serializer = new DefaultSerializer();
             var client = new AnalyticsClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
-                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
-            try
-            {
-                await client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions()).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                if(ex.GetType() != type)
+            var ex = await Assert.ThrowsAnyAsync<CouchbaseException>(() =>
+                client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions()));
+
+            // Exact type: every mapped exception derives from CouchbaseException.
+            Assert.IsType(type, ex);
+        }
+
+        [Theory]
+        // Retryable codes are not thrown by the client; the retry orchestrator raises NoRetryException.
+        [InlineData(23000, typeof(TemporaryFailureException))]
+        [InlineData(23007, typeof(JobQueueFullException))]
+        public async Task Retryable_Error_Sets_NoRetryException(int errorCode, Type type)
+        {
+            var response = "{\"requestID\":\"eb8a8d08-9e25-4473-81f8-6565c51a43d9\",\"signature\":{\"*\": \"*\"},\"errors\":[{\"code\":XXXX,\"msg\":\"Some error\"}],\"status\": \"fatal\"}";
+            var httpClient = new HttpClient(
+                FakeHttpMessageHandler.Create(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
                 {
-                    throw;
+                    Content = new StringContent(response.Replace("XXXX", errorCode.ToString()))
+                })) ;
+            var httpClientFactory = new MockHttpClientFactory(httpClient);
+
+            var nodeMock = new Mock<IClusterNode>();
+            nodeMock.Setup(n => n.AnalyticsUri)
+                .Returns(new Uri("http://localhost:8096"));
+
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
                 }
-            }
+            };
+
+            nodeMock.Setup(n => n.NodesAdapter)
+                .Returns(nodeAdapterMock.Object);
+
+            var mockServiceUriProvider = new Mock<IServiceUriProvider>();
+            mockServiceUriProvider
+                .Setup(m => m.GetRandomAnalyticsUri())
+                .Returns(new Uri("http://localhost:8096"));
+            mockServiceUriProvider
+                .Setup(m => m.GetRandomAnalyticsNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
+                .Returns(nodeMock.Object);
+
+            var serializer = new DefaultSerializer();
+            var client = new AnalyticsClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
+
+            var result = await client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions());
+
+            var analyticsResult = Assert.IsAssignableFrom<AnalyticsResultBase<dynamic>>(result);
+            Assert.True(analyticsResult.ShouldRetry());
+            Assert.IsType(type, analyticsResult.NoRetryException);
         }
 
         [Fact]
         public async Task QueryAsync_Throws_CouchbaseException_If_EnterpriseAnalytics()
         {
             var httpClient = new HttpClient(
-                FakeHttpMessageHandler.Create(request => new HttpResponseMessage(HttpStatusCode.OK)
+                FakeHttpMessageHandler.Create(_ => new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("{}")
                 })
@@ -244,26 +308,29 @@ namespace Couchbase.UnitTests.Analytics
             nodeMock.Setup(n => n.HasAnalytics)
                 .Returns(true);
 
-            var nodeAdapterMock = new Mock<NodeAdapter>();
-            nodeAdapterMock.Object.CanonicalHostname = "localhost";
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
+                }
+            };
 
             nodeMock.Setup(n => n.NodesAdapter)
                 .Returns(nodeAdapterMock.Object);
 
-            var globalConfig = ResourceHelper.ReadResource(@"Documents\Configs\config-with-analytics-prod.json", InternalSerializationContext.Default.BucketConfig);
+            var globalConfig = ResourceHelper.ReadResource(@"Documents\Configs\config-with-analytics-prod.json", InternalSerializationContext.Default.ClusterConfig);
 
-            var clusterContext = new ClusterContext()
-            {
-                GlobalConfig = globalConfig
-            };
+            var clusterContext = new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password"));
+            clusterContext.Topology.GlobalConfig = globalConfig;
 
-            clusterContext.AddNode(nodeMock.Object);
+            clusterContext.Topology.AddNode(nodeMock.Object);
 
             var serviceUriProvider = new ServiceUriProvider(clusterContext);
 
             var serializer = new DefaultSerializer();
             var client = new AnalyticsClient(httpClientFactory, serviceUriProvider, serializer,
-                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
             var exception = await Assert.ThrowsAsync<CouchbaseException>(
                 () => client.QueryAsync<dynamic>("SELECT * FROM `default`;", new AnalyticsOptions())
@@ -277,7 +344,7 @@ namespace Couchbase.UnitTests.Analytics
         public async Task QueryAsync_Succeeds_When_Prod_Is_Valid()
         {
             var httpClient = new HttpClient(
-                FakeHttpMessageHandler.Create(request => new HttpResponseMessage(HttpStatusCode.OK)
+                FakeHttpMessageHandler.Create(_ => new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("{}")
                 })
@@ -290,26 +357,29 @@ namespace Couchbase.UnitTests.Analytics
             nodeMock.Setup(n => n.HasAnalytics)
                 .Returns(true);
 
-            var nodeAdapterMock = new Mock<NodeAdapter>();
-            nodeAdapterMock.Object.CanonicalHostname = "localhost";
+            var nodeAdapterMock = new Mock<NodeAdapter>
+            {
+                Object =
+                {
+                    CanonicalHostname = "localhost"
+                }
+            };
 
             nodeMock.Setup(n => n.NodesAdapter)
                 .Returns(nodeAdapterMock.Object);
 
-            var globalConfig = ResourceHelper.ReadResource(@"Documents\Configs\config-with-server-prod.json", InternalSerializationContext.Default.BucketConfig);
+            var globalConfig = ResourceHelper.ReadResource(@"Documents\Configs\config-with-server-prod.json", InternalSerializationContext.Default.ClusterConfig);
 
-            var clusterContext = new ClusterContext()
-            {
-                GlobalConfig = globalConfig
-            };
+            var clusterContext = new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password"));
+            clusterContext.Topology.GlobalConfig = globalConfig;
 
-            clusterContext.AddNode(nodeMock.Object);
+            clusterContext.Topology.AddNode(nodeMock.Object);
 
             var serviceUriProvider = new ServiceUriProvider(clusterContext);
 
             var serializer = new DefaultSerializer();
             var client = new AnalyticsClient(httpClientFactory, serviceUriProvider, serializer,
-                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                new Mock<ILogger<AnalyticsClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
 
             var noException = await Record.ExceptionAsync(

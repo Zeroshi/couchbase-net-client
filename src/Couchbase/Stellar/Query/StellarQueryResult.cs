@@ -4,11 +4,13 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Retry;
 using Couchbase.Protostellar.Query.V1;
 using Couchbase.Query;
 using Couchbase.Stellar.Core;
+using Couchbase.Stellar.Core.Retry;
 using Google.Protobuf;
 using Google.Protobuf.Collections;
 using Grpc.Core;
@@ -22,15 +24,18 @@ internal class StellarQueryResult<T> : IQueryResult<T>
     private readonly AsyncServerStreamingCall<QueryResponse> _streamingQueryResponse;
     private readonly ITypeSerializer _serializer;
     private readonly IAsyncStreamReader<QueryResponse> _streamReader;
+    private readonly Func<Exception, Exception> _mapMidStreamError;
     private readonly List<T> _tempResults = new();
     private bool _hasReadHeader;
     private volatile bool _disposed;
+    private readonly StreamSpan _span = new();
 
-    public StellarQueryResult(AsyncServerStreamingCall<QueryResponse> streamingQueryResponse, ITypeSerializer serializer)
+    public StellarQueryResult(AsyncServerStreamingCall<QueryResponse> streamingQueryResponse, ITypeSerializer serializer, Func<Exception, Exception> mapMidStreamError)
     {
         _streamingQueryResponse = streamingQueryResponse;
         _streamReader = _streamingQueryResponse.ResponseStream;
         _serializer = serializer;
+        _mapMidStreamError = mapMidStreamError;
     }
     public void Dispose()
     {
@@ -39,7 +44,20 @@ internal class StellarQueryResult<T> : IQueryResult<T>
             _disposed = true;
             _streamingQueryResponse.Dispose();
         }
+        // After the call is disposed, so that the gRPC span ends first.
+        _span.End();
     }
+
+    /// <summary>
+    /// Ends <paramref name="span"/> when the response stream closes: when enumeration reads to the
+    /// end of the stream, when the stream fails, or when this result is disposed (RFC 77).
+    /// </summary>
+    internal void EndSpanWhenStreamCloses(IRequestSpan span)
+    {
+        // The stream has already closed if the result was disposed.
+        _span.Attach(span, _disposed);
+    }
+
 
     private bool ProfileIsNull(ByteString profile)
     {
@@ -84,10 +102,10 @@ internal class StellarQueryResult<T> : IQueryResult<T>
 
     public async IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = new CancellationToken())
     {
-        if (_hasReadHeader)
-        {
-            await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        }
+        // Idempotent (guarded by _hasReadHeader): normally the first response was already read inside
+        // the retry orchestrator via GrpcCall, but call it unconditionally so direct enumeration still
+        // reads the header/first response rather than treating it as mid-stream.
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
 
         //enumerate the first response
         foreach (var result in _tempResults)
@@ -96,42 +114,58 @@ internal class StellarQueryResult<T> : IQueryResult<T>
         }
         _tempResults.Clear();
 
-        //enumerate the rest of te responses
-        while (await _streamReader.MoveNext(cancellationToken).ConfigureAwait(false))
+        // First response was already read under the retry orchestrator; a failure here is
+        // mid-stream. Map it to the exception to throw (see MapMidStreamException). MoveNext sits in
+        // the try because a yield can't live inside a catch.
+        // The span ends here only if the stream closed. If the caller stops early, the stream
+        // stays open and Dispose ends the span.
+        var streamClosed = false;
+        try
         {
-            foreach (var queryResponse in _streamReader.Current.Rows)
+            while (true)
             {
-                if (queryResponse == null) continue;
-                var deserializedObj = _serializer.Deserialize<T>(queryResponse.Memory);
-                if (deserializedObj == null)
+                bool hasNext;
+                try
                 {
-                    Errors.Add(new Error { Message = "Failed to deserialize item." });
+                    hasNext = await _streamReader.MoveNext(cancellationToken).ConfigureAwait(false);
                 }
-                else
+                catch (Exception e)
                 {
-                    yield return deserializedObj;
+                    streamClosed = true;
+                    _span.Fail();
+                    if (e is RpcException || StellarRetryHandler.IsTransientTransportException(e))
+                    {
+                        throw _mapMidStreamError(e);
+                    }
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    streamClosed = true;
+                    break;
+                }
+
+                foreach (var queryResponse in _streamReader.Current.Rows)
+                {
+                    if (queryResponse == null) continue;
+                    var deserializedObj = _serializer.Deserialize<T>(queryResponse.Memory);
+                    if (deserializedObj == null)
+                    {
+                        Errors.Add(new Error { Message = "Failed to deserialize item." });
+                    }
+                    else
+                    {
+                        yield return deserializedObj;
+                    }
                 }
             }
         }
-    }
-
-    public async IAsyncEnumerator<T> GetAsyncEnumerator2(CancellationToken cancellationToken = new())
-    {
-        var responseStream = _streamingQueryResponse.ResponseStream;
-        while (await responseStream.MoveNext(cancellationToken).ConfigureAwait(false))
+        finally
         {
-            foreach (var queryResponse in responseStream.Current.Rows)
+            if (streamClosed)
             {
-                if (queryResponse == null) continue;
-                var deserializedObj = _serializer.Deserialize<T>(queryResponse.Memory);
-                if (deserializedObj == null)
-                {
-                    Errors.Add(new Error { Message = "Failed to deserialize item."});
-                }
-                else
-                {
-                    yield return deserializedObj;
-                }
+                _span.End();
             }
         }
     }

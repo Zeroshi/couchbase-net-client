@@ -47,7 +47,7 @@ internal class GetMultiManager<TSpec, TResult>
     private Phase _phase;
     private const int Concurrency = 100;
     private readonly ILogger<GetMultiManager<TSpec, TResult>> _logger;
-    private readonly IRedactor _redactor;
+    private readonly Redactor _redactor;
 
     private enum Phase
     {
@@ -84,7 +84,10 @@ internal class GetMultiManager<TSpec, TResult>
                    ["deadline_remaining"] = _deadline - DateTimeOffset.UtcNow
                }))
         {
+            // This method only forwards the template. An interpolated template does not build: see the overloads below.
+#pragma warning disable CA2254
             _logger.Log(level, msg, args);
+#pragma warning restore CA2254
         }
     }
 
@@ -92,6 +95,24 @@ internal class GetMultiManager<TSpec, TResult>
     private void LogWarning(string message, params object?[] args) => Log(LogLevel.Warning, message, args);
     private void LogInfo(string message, params object?[] args) => Log(LogLevel.Information, message, args);
     private void LogDebug(string message, params object?[] args) => Log(LogLevel.Debug, message, args);
+
+#if NET6_0_OR_GREATER
+    // An interpolated template binds to these overloads and fails to build. See InterpolatedLogTemplate.
+    [Obsolete(InterpolatedLogTemplate.Message, error: true)]
+    private void Log(LogLevel level, InterpolatedLogTemplate msg, params object?[] args) => throw new NotSupportedException();
+
+    [Obsolete(InterpolatedLogTemplate.Message, error: true)]
+    private void LogError(InterpolatedLogTemplate message, params object?[] args) => throw new NotSupportedException();
+
+    [Obsolete(InterpolatedLogTemplate.Message, error: true)]
+    private void LogWarning(InterpolatedLogTemplate message, params object?[] args) => throw new NotSupportedException();
+
+    [Obsolete(InterpolatedLogTemplate.Message, error: true)]
+    private void LogInfo(InterpolatedLogTemplate message, params object?[] args) => throw new NotSupportedException();
+
+    [Obsolete(InterpolatedLogTemplate.Message, error: true)]
+    private void LogDebug(InterpolatedLogTemplate message, params object?[] args) => throw new NotSupportedException();
+#endif
 
     private static TResult CreateResult(List<TSpec> specs)
     {
@@ -175,7 +196,7 @@ internal class GetMultiManager<TSpec, TResult>
             var atrCollection =
                 await AtrRepository.GetAtrCollection(atrRef, _specs[0].Collection).CAF(); // TODO: adjust timeout!!
             // Need to add error handling and timeout passed into the FindEntryForTransacton call
-            var atr = await AtrRepository.FindEntryForTransaction(atrCollection!, atrRef.Id!, id.AttemptId).CAF();
+            var atr = await AtrRepository.FindEntryForTransaction(atrCollection!, atrRef.Id!, id.AttemptId, logger: _logger).CAF();
             if (atr == null)
             {
                 // the txn could have expired pre-commit and been cleaned up, or it could have been
@@ -193,6 +214,11 @@ internal class GetMultiManager<TSpec, TResult>
                         ? Signal.Completed
                         : Signal.ResetAndRetry;
                 }
+                // mark the docs in T1 to be fetched again, so the next pass sees whether T1 committed.
+                _result.IterateResults(
+                    result => result?.TransactionXattrs?.Id?.Transactionid == id.Transactionid,
+                    (_, idx) => _result.GetMultiSpecResult(idx).State =
+                        GetMultiSpecResult.DocState.ToFetch);
                 _phase = Phase.ResolvingT1AtrEntryMissing;
                 return Signal.Retry;
             }
@@ -348,7 +374,7 @@ internal class GetMultiManager<TSpec, TResult>
             {
                 _attemptContext.CheckExpiryAndThrow(null, "getMultiIndividualDocument");
                 LogDebug(
-                    $"Fetching document {id}, allowReplica={_allowReplica}",
+                    "Fetching document {id}, allowReplica={allowReplica}",
                     _redactor.UserData(id), _allowReplica);
                 var result =
                     await _attemptContext._docs

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Couchbase.Core.Compatibility;
+using Couchbase.Core.Exceptions;
+using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.KeyValue.RangeScan;
 using Couchbase.Management.Query;
 
@@ -168,7 +170,36 @@ namespace Couchbase.KeyValue
         /// <param name="id">The id of the document.</param>
         /// <param name="options">Any optional parameters.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the JSON object or scalar encapsulated in a list of <see cref="IGetReplicaResult"/> API objects.</returns>
+        [Obsolete("Use GetAllReplicasStreamAsync instead. This overload will be removed in the next major version, and GetAllReplicasStreamAsync renamed to GetAllReplicasAsync.")]
         IEnumerable<Task<IGetReplicaResult>> GetAllReplicasAsync(string id, GetAllReplicasOptions? options = null);
+
+        /// <summary>
+        /// Gets a stream of document data from the server, leveraging both the active and all available
+        /// replicas. Results are yielded in the order they arrive.
+        /// </summary>
+        /// <remarks>
+        /// A read that fails on the active or on a replica is left out of the stream, so the stream is
+        /// empty if every read fails. Errors that apply to the whole call, such as an unusable server
+        /// group, are thrown here rather than on enumeration.
+        /// </remarks>
+        /// <param name="id">The id of the document.</param>
+        /// <param name="options">Any optional parameters.</param>
+        /// <returns>An <see cref="IAsyncEnumerable{T}"/> of <see cref="IGetReplicaResult"/>, one for each read that succeeds.</returns>
+        IAsyncEnumerable<IGetReplicaResult> GetAllReplicasStreamAsync(string id, GetAllReplicasOptions? options = null);
+
+        /// <summary>
+        /// Reads the document from a single replica chosen by the strategy. Only one request is sent.
+        /// </summary>
+        /// <param name="id">The id of the document.</param>
+        /// <param name="strategy">Chooses which replica to read from.</param>
+        /// <param name="options">Any optional parameters.</param>
+        /// <returns>An asynchronous <see cref="Task"/> containing an <see cref="IGetReplicaResult"/>.</returns>
+        /// <exception cref="DocumentNotFoundOnReplicaException">The document was not found on that replica.</exception>
+        /// <exception cref="ReplicaIndexOutOfBoundsException">The bucket does not have that many replicas.</exception>
+        /// <exception cref="ReplicaIndexCurrentlyUnavailableException">The replica exists but is not available right now.</exception>
+        /// <exception cref="UnambiguousTimeoutException">The operation did not complete in time.</exception>
+        [InterfaceStability(Level.Uncommitted)]
+        Task<IGetReplicaResult> GetReplicaAsync(string id, GetReplicaStrategy strategy, GetReplicaOptions? options = null);
 
         #endregion
 
@@ -178,7 +209,7 @@ namespace Couchbase.KeyValue
         /// Allows the chaining of Sub-Document fetch operations like, Get("path") and Exists("path") into a single atomic fetch.
         /// </summary>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> object.</returns>
         Task<ILookupInResult> LookupInAsync(string id, IEnumerable<LookupInSpec> specs, LookupInOptions? options = null);
@@ -187,7 +218,7 @@ namespace Couchbase.KeyValue
         /// Gets a stream of document data from the server using LookupIn, leveraging both the active and all available replicas, returning only the first result.
         /// </summary>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         Task<ILookupInReplicaResult> LookupInAnyReplicaAsync(string id, IEnumerable<LookupInSpec> specs, LookupInAnyReplicaOptions? options = null);
@@ -196,7 +227,7 @@ namespace Couchbase.KeyValue
         /// Gets a stream of document data from the server using LookupIn, leveraging both the active and all available replicas.
         /// </summary>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         IAsyncEnumerable<ILookupInReplicaResult> LookupInAllReplicasAsync(string id, IEnumerable<LookupInSpec> specs, LookupInAllReplicasOptions? options = null);
@@ -205,7 +236,7 @@ namespace Couchbase.KeyValue
         /// Allows the chaining of Sub-Document mutation operations on a specific document in a single atomic transaction.
         /// </summary>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of mutation operations - requires at least one. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the mutation as an <see cref="IMutateInResult"/> object.</returns>
         Task<IMutateInResult> MutateInAsync(string id, IEnumerable<MutateInSpec> specs, MutateInOptions? options = null);

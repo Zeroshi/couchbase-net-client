@@ -1,4 +1,7 @@
+#nullable enable
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Net;
@@ -8,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
 using Couchbase.Core.DataMapping;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
@@ -15,6 +19,7 @@ using Couchbase.Core.Exceptions.Search;
 using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.Logging;
 using Couchbase.Core.RateLimiting;
+using Couchbase.Core.Retry;
 using Couchbase.Core.Retry.Search;
 using Couchbase.KeyValue;
 using Couchbase.Search.Queries.Simple;
@@ -24,7 +29,6 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-#nullable enable
 
 namespace Couchbase.Search
 {
@@ -34,6 +38,9 @@ namespace Couchbase.Search
     /// <seealso cref="ISearchClient" />
     internal sealed class SearchClient : HttpServiceBase, ISearchClient
     {
+        /// <inheritdoc />
+        protected override StatsService StatsService => StatsService.Search;
+
         internal const string SearchRequiresUnreferencedMembersWarning =
             "Couchbase FTS might require types that cannot be statically analyzed. Make sure all required types are preserved.";
         internal const string SearchRequiresDynamicCodeWarning =
@@ -43,11 +50,8 @@ namespace Couchbase.Search
         private readonly ILogger<SearchClient> _logger;
         private readonly IRequestTracer _tracer;
         private readonly IDataMapper _dataMapper;
-        private readonly IAppTelemetryCollector _appTelemetryCollector;
+        private readonly Redactor _redactor;
         private string Escape(string pathValue) => Uri.EscapeDataString(pathValue);
-
-        //for log redaction
-        //private Func<object, string> User = RedactableArgument.UserAction;
 
         [RequiresUnreferencedCode(SearchRequiresUnreferencedMembersWarning)]
         [RequiresDynamicCode(SearchRequiresDynamicCodeWarning)]
@@ -56,15 +60,15 @@ namespace Couchbase.Search
             IServiceUriProvider serviceUriProvider,
             ILogger<SearchClient> logger,
             IRequestTracer tracer,
-            IAppTelemetryCollector appTelemetryCollector)
+            Redactor redactor)
             : base(httpClientFactory)
         {
             _serviceUriProvider = serviceUriProvider ?? throw new ArgumentNullException(nameof(serviceUriProvider));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _tracer = tracer;
+            _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
             // Always use the SearchDataMapper
             _dataMapper = new SearchDataMapper();
-            _appTelemetryCollector = appTelemetryCollector;
         }
 
         /// <summary>
@@ -91,11 +95,11 @@ namespace Couchbase.Search
 
             using var encodingSpan = rootSpan.EncodingSpan();
 
-            // try get Search nodes
-            var searchNode = _serviceUriProvider.GetRandomSearchNode();
+            // try get Search nodes, excluding nodes that failed on prior retries
+            var searchNode = _serviceUriProvider.GetRandomSearchNode(ftsSearchRequest.ExcludedNodes);
             var searchUri = searchNode.SearchUri;
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
-            TimeSpan? requestElapsed;
+            var requestStopwatch = LightweightStopwatch.StartNew();
+            TimeSpan requestElapsed;
 
             rootSpan.WithRemoteAddress(searchUri);
 
@@ -108,7 +112,7 @@ namespace Couchbase.Search
             };
 
             _logger.LogDebug("Sending FTS query with a context id {contextId} to server {searchUri}",
-                ftsSearchRequest.ClientContextId, uriBuilder.ToString());
+                ftsSearchRequest.ClientContextId, _redactor.SystemData(uriBuilder.ToString()));
 
             var searchResult = new SearchResult();
 
@@ -137,7 +141,7 @@ namespace Couchbase.Search
             var searchBody = requestJson.ToString(Formatting.None);
             if (_logger.IsEnabled(LogLevel.Trace))
             {
-                _logger.LogTrace(searchBody);
+                _logger.LogTrace("Sending FTS query body: {searchBody}", _redactor.UserData(searchBody));
             }
 
             string? errors = null;
@@ -151,8 +155,9 @@ namespace Couchbase.Search
                 {
                     Content = content
                 };
+                HttpRequestPhases.Attach(httpRequestMessage, ftsSearchRequest?.Phases);
 
-                requestStopwatch?.Restart();
+                requestStopwatch.Restart();
 
                 // Search doesn't support streaming the response objects, however we can still get a small performance gain by reading
                 // the HTTP response body as it arrives instead of waiting for the entire response to arrive. Therefore, use the
@@ -160,21 +165,22 @@ namespace Couchbase.Search
                 // query clients is not required as the response body will be fully read before this method returns.
                 using var response = await httpClient.SendAsync(httpRequestMessage, HttpClientFactory.DefaultCompletionOption, cancellationToken)
                     .ConfigureAwait(false);
-                requestElapsed = requestStopwatch?.Elapsed;
+                requestElapsed = requestStopwatch.Elapsed;
+
+                MetricTracker.AppTelemetry.TrackOperation(
+                    requestElapsed,
+                    searchNode.NodesAdapter?.CanonicalHostname,
+                    searchNode.NodesAdapter?.AlternateHostname,
+                    searchNode.NodeUuid,
+                    AppTelemetryServiceType.Search,
+                    AppTelemetryCounterType.Total);
+
                 dispatchSpan.Dispose();
 
-                using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                using (var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
                 {
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            requestElapsed,
-                            searchNode.NodesAdapter.CanonicalHostname,
-                            searchNode.NodesAdapter?.AlternateHostname,
-                            searchNode.NodeUuid,
-                            AppTelemetryServiceType.Search,
-                            AppTelemetryCounterType.Total);
-
                         searchResult = await _dataMapper.MapAsync<SearchResult>(stream, cancellationToken).ConfigureAwait(false);
                     }
                     else
@@ -193,11 +199,11 @@ namespace Couchbase.Search
                         var ctx = new SearchErrorContext
                         {
                             HttpStatus = response.StatusCode,
-                            IndexName = ftsSearchRequest!.Index,
+                            IndexName = _redactor.MetaDataString(ftsSearchRequest!.Index),
                             ClientContextId = ftsSearchRequest.ClientContextId,
-                            Statement = ftsSearchRequest.Statement,
+                            Statement = _redactor.UserDataString(ftsSearchRequest.Statement),
                             Errors = errors,
-                            Query = ftsSearchRequest.ToJson(),
+                            Query = _redactor.UserDataString(ftsSearchRequest.ToJson()),
                             Message = errors
                         };
 
@@ -242,6 +248,12 @@ namespace Couchbase.Search
                             }
                         }
 
+                        // RFC 58: an HTTP 400 that nothing above maps is an invalid argument.
+                        if (response.StatusCode == HttpStatusCode.BadRequest)
+                        {
+                            throw new InvalidArgumentException(errors ?? "") { Context = ctx };
+                        }
+
                         //Internal service errors
                         if (response.StatusCode == HttpStatusCode.InternalServerError)
                         {
@@ -269,11 +281,11 @@ namespace Couchbase.Search
                             Context = new SearchErrorContext
                             {
                                 HttpStatus = response.StatusCode,
-                                IndexName = ftsSearchRequest!.Index,
+                                IndexName = _redactor.MetaDataString(ftsSearchRequest!.Index),
                                 ClientContextId = ftsSearchRequest.ClientContextId,
-                                Statement = ftsSearchRequest.Statement,
+                                Statement = _redactor.UserDataString(ftsSearchRequest.Statement),
                                 Errors = errors,
-                                Query = ftsSearchRequest.ToJson()
+                                Query = _redactor.UserDataString(ftsSearchRequest.ToJson())
                             }
                         };
                     }
@@ -283,11 +295,11 @@ namespace Couchbase.Search
             }
             catch (OperationCanceledException e)
             {
-                requestElapsed = requestStopwatch?.Elapsed;
+                requestElapsed = requestStopwatch.Elapsed;
                 //treat as an orphaned response
                 rootSpan.LogOrphaned();
 
-                _appTelemetryCollector.IncrementMetrics(
+                MetricTracker.AppTelemetry.TrackOperation(
                     requestElapsed,
                     searchNode.NodesAdapter!.CanonicalHostname,
                     searchNode.NodesAdapter.AlternateHostname,
@@ -301,21 +313,21 @@ namespace Couchbase.Search
                     Context = new SearchErrorContext
                     {
                         HttpStatus = HttpStatusCode.RequestTimeout,
-                        IndexName = ftsSearchRequest!.Index,
+                        IndexName = _redactor.MetaDataString(ftsSearchRequest!.Index),
                         ClientContextId = ftsSearchRequest.ClientContextId,
-                        Statement = ftsSearchRequest.Statement,
+                        Statement = _redactor.UserDataString(ftsSearchRequest.Statement),
                         Errors = errors,
-                        Query = ftsSearchRequest.ToJson()
+                        Query = _redactor.UserDataString(ftsSearchRequest.ToJson())
                     }
                 };
             }
             catch (HttpRequestException e)
             {
-                requestElapsed = requestStopwatch?.Elapsed;
+                requestElapsed = requestStopwatch.Elapsed;
                 //treat as an orphaned response
                 rootSpan.LogOrphaned();
 
-                _appTelemetryCollector.IncrementMetrics(
+                MetricTracker.AppTelemetry.TrackOperation(
                     requestElapsed,
                     searchNode.NodesAdapter!.CanonicalHostname,
                     searchNode.NodesAdapter.AlternateHostname,
@@ -323,17 +335,44 @@ namespace Couchbase.Search
                     AppTelemetryServiceType.Search,
                     AppTelemetryCounterType.Canceled);
 
+                // Search is always idempotent → exclude this node and let the orchestrator re-dispatch
+                if (e.TryExcludeFailedNode(isReadOnly: true, ftsSearchRequest, searchUri))
+                {
+                    _logger.LogDebug(LoggingEvents.SearchEvent,
+                        "Search request hit a retriable transport error on node {endpoint}, will retry.",
+                        searchUri);
+
+                    // Synthetic result flagged for retry so the orchestrator re-dispatches to another node;
+                    // NoRetryException is surfaced only if the retry strategy decides not to retry.
+                    searchResult = new SearchResult();
+                    searchResult.RetryReason = RetryReason.ServiceNotAvailable;
+                    searchResult.NoRetryException = new RequestCanceledException("The query was canceled.", e)
+                    {
+                        Context = new SearchErrorContext
+                        {
+                            HttpStatus = HttpStatusCode.RequestTimeout,
+                            IndexName = _redactor.MetaDataString(ftsSearchRequest!.Index),
+                            ClientContextId = ftsSearchRequest.ClientContextId,
+                            Statement = _redactor.UserDataString(ftsSearchRequest.Statement),
+                            Errors = errors,
+                            Query = _redactor.UserDataString(ftsSearchRequest.ToJson())
+                        }
+                    };
+                    UpdateLastActivity();
+                    return searchResult;
+                }
+
                 _logger.LogDebug(LoggingEvents.SearchEvent, e, "Search request cancelled.");
                 throw new RequestCanceledException("The query was canceled.", e)
                 {
                     Context = new SearchErrorContext
                     {
                         HttpStatus = HttpStatusCode.RequestTimeout,
-                        IndexName = ftsSearchRequest!.Index,
+                        IndexName = _redactor.MetaDataString(ftsSearchRequest!.Index),
                         ClientContextId = ftsSearchRequest.ClientContextId,
-                        Statement = ftsSearchRequest.Statement,
+                        Statement = _redactor.UserDataString(ftsSearchRequest.Statement),
                         Errors = errors,
-                        Query = ftsSearchRequest.ToJson()
+                        Query = _redactor.UserDataString(ftsSearchRequest.ToJson())
                     }
                 };
             }

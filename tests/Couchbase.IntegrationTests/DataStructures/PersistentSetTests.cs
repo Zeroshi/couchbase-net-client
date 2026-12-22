@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Couchbase.Core.Logging;
 using Couchbase.DataStructures;
 using Couchbase.IntegrationTests.Fixtures;
+using Couchbase.Test.Common.Fixtures;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -51,8 +52,8 @@ namespace Couchbase.IntegrationTests.DataStructures
 
         private async Task<IPersistentSet<Foo>> GetPersistentSet([CallerMemberName] string id = "")
         {
-            var collection = await _fixture.GetDefaultCollectionAsync().ConfigureAwait(false);
-            return new PersistentSet<Foo>(collection, $"{nameof(PersistentSetTests)}-{id}", new Mock<ILogger>().Object, new Mock<IRedactor>().Object);
+            var collection = await _fixture.GetDefaultCollectionAsync();
+            return new PersistentSet<Foo>(collection, $"{nameof(PersistentSetTests)}-{id}", new Mock<ILogger>().Object, new Redactor(RedactionLevel.None));
         }
 
         [Fact]

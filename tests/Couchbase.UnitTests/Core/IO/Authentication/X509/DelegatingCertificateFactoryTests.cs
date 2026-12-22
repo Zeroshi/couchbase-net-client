@@ -5,6 +5,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.IO.Authentication.X509;
+using Couchbase.UnitTests.Helpers;
 using Moq;
 using Xunit;
 
@@ -122,6 +123,50 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
             // Assert
             Assert.True(factory.HasUpdates);
             _mockCertificateFactory.Verify(x => x.GetCertificates(), Times.Exactly(2));
+
+            var refreshed = factory.GetCertificates().Cast<X509Certificate2>().ToArray();
+            Assert.Equal(newCertificates.Count, refreshed.Length);
+            foreach (var certificate in newCertificates.Cast<X509Certificate2>())
+            {
+                Assert.Contains(certificate, refreshed);
+            }
+            Assert.DoesNotContain(initialCertificates[0], refreshed);
+        }
+
+        [Fact]
+        public void RefreshClientHandler_SecondRefreshWithSameCertificates_ShouldNotReportUpdates()
+        {
+            // Arrange
+            var initialCertificates = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(10));
+            var newCertificates = CreateTestCertificateCollection(2, DateTime.UtcNow.AddDays(20));
+
+            _mockCertificateFactory.SetupSequence(x => x.GetCertificates())
+                                  .Returns(initialCertificates)
+                                  .Returns(newCertificates)
+                                  .Returns(newCertificates);
+
+            var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
+
+            // Initialize cache
+            factory.GetCertificates();
+
+            // Act
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+            var hasUpdatesAfterFirstRefresh = factory.HasUpdates;
+
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+            var hasUpdatesAfterSecondRefresh = factory.HasUpdates;
+
+            // Assert
+            Assert.True(hasUpdatesAfterFirstRefresh);
+            Assert.False(hasUpdatesAfterSecondRefresh);
+
+            var cached = factory.GetCertificates().Cast<X509Certificate2>().ToArray();
+            Assert.Equal(newCertificates.Count, cached.Length);
+            foreach (var certificate in newCertificates.Cast<X509Certificate2>())
+            {
+                Assert.Contains(certificate, cached);
+            }
         }
 
         [Fact]
@@ -176,6 +221,130 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
         }
 
         [Fact]
+        public void RefreshClientHandler_WithOverlappingCertificates_ShouldKeepBoth()
+        {
+            // Arrange
+            var initialCertificates = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(20));
+            var certificateA = initialCertificates[0];
+            var certificateB = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(20))[0];
+            var overlappingCertificates = new X509Certificate2Collection { certificateA, certificateB };
+
+            _mockCertificateFactory.SetupSequence(x => x.GetCertificates())
+                                  .Returns(initialCertificates)
+                                  .Returns(overlappingCertificates);
+
+            var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
+
+            // Initialize cache
+            factory.GetCertificates();
+
+            // Act
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+
+            // Assert
+            Assert.True(factory.HasUpdates);
+
+            var cached = factory.GetCertificates().Cast<X509Certificate2>().ToArray();
+            Assert.Equal(2, cached.Length);
+            Assert.Contains(certificateA, cached);
+            Assert.Contains(certificateB, cached);
+        }
+
+        [Fact]
+        public void RefreshClientHandler_WithSameCertificatesTwice_ShouldNotFlipTheCache()
+        {
+            // Arrange
+            var initialCertificates = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(20));
+            var certificateA = initialCertificates[0];
+            var certificateB = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(20))[0];
+            var overlappingCertificates = new X509Certificate2Collection { certificateA, certificateB };
+
+            _mockCertificateFactory.SetupSequence(x => x.GetCertificates())
+                                  .Returns(initialCertificates)
+                                  .Returns(overlappingCertificates)
+                                  .Returns(overlappingCertificates);
+
+            var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
+
+            // Initialize cache
+            factory.GetCertificates();
+
+            // Act
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+            var hasUpdatesAfterFirstRefresh = factory.HasUpdates;
+
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+            var hasUpdatesAfterSecondRefresh = factory.HasUpdates;
+
+            // Assert
+            Assert.True(hasUpdatesAfterFirstRefresh);
+            Assert.False(hasUpdatesAfterSecondRefresh);
+
+            var cached = factory.GetCertificates().Cast<X509Certificate2>().ToArray();
+            Assert.Equal(2, cached.Length);
+            Assert.Contains(certificateA, cached);
+            Assert.Contains(certificateB, cached);
+        }
+
+        [Fact]
+        public void RefreshClientHandler_WithRemovedCertificate_ShouldDropIt()
+        {
+            // Arrange
+            var initialCertificates = CreateTestCertificateCollection(2, DateTime.UtcNow.AddDays(20));
+            var certificateA = initialCertificates[0];
+            var certificateB = initialCertificates[1];
+            var remainingCertificates = new X509Certificate2Collection(certificateB);
+
+            _mockCertificateFactory.SetupSequence(x => x.GetCertificates())
+                                  .Returns(initialCertificates)
+                                  .Returns(remainingCertificates);
+
+            var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
+
+            // Initialize cache
+            factory.GetCertificates();
+
+            // Act
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+
+            // Assert
+            Assert.True(factory.HasUpdates);
+
+            var cached = factory.GetCertificates().Cast<X509Certificate2>().ToArray();
+            Assert.Single(cached);
+            Assert.Contains(certificateB, cached);
+            Assert.DoesNotContain(certificateA, cached);
+        }
+
+        [Fact]
+        public void RefreshClientHandler_WithNoUsableCertificates_ShouldKeepTheCache()
+        {
+            // Arrange
+            var initialCertificates = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(20));
+            var certificateA = initialCertificates[0];
+            var expiringCertificates = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(1));
+
+            _mockCertificateFactory.SetupSequence(x => x.GetCertificates())
+                                  .Returns(initialCertificates)
+                                  .Returns(expiringCertificates);
+
+            var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
+
+            // Initialize cache
+            factory.GetCertificates();
+
+            // Act
+            factory.RefreshCertificates(TimeSpan.FromDays(5));
+
+            // Assert
+            Assert.False(factory.HasUpdates);
+
+            var cached = factory.GetCertificates().Cast<X509Certificate2>().ToArray();
+            Assert.Single(cached);
+            Assert.Contains(certificateA, cached);
+        }
+
+        [Fact]
         public void RefreshClientHandler_ResetsHasUpdatesFlag()
         {
             // Arrange
@@ -204,12 +373,12 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
             var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
 
             // Assert
-            Assert.IsAssignableFrom<IRotatingCertificateFactory>(factory);
-            Assert.IsAssignableFrom<ICertificateFactory>(factory);
+            Assert.IsType<IRotatingCertificateFactory>(factory, exactMatch: false);
+            Assert.IsType<ICertificateFactory>(factory, exactMatch: false);
         }
 
         [Fact]
-        public void GetCertificates_ConcurrentAccess_ShouldBeThreadSafe()
+        public async Task vGetCertificates_ConcurrentAccess_ShouldBeThreadSafe()
         {
             // Arrange
             var certificates = CreateTestCertificateCollection(3);
@@ -237,7 +406,7 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
                 }
             })).ToArray();
 
-            Task.WaitAll(tasks);
+            await Task.WhenAll(tasks);
 
             // Assert
             Assert.All(exceptions, ex => Assert.Null(ex));
@@ -247,7 +416,7 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
         }
 
         [Fact]
-        public void RefreshClientHandler_ConcurrentAccess_ShouldBeThreadSafe()
+        public async Task RefreshClientHandler_ConcurrentAccess_ShouldBeThreadSafe()
         {
             // Arrange
             var initialCertificates = CreateTestCertificateCollection(1, DateTime.UtcNow.AddDays(10));
@@ -275,7 +444,7 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
                 }
             })).ToArray();
 
-            Task.WaitAll(tasks);
+            await Task.WhenAll(tasks);
 
             // Assert
             Assert.All(exceptions, ex => Assert.Null(ex));
@@ -317,24 +486,41 @@ namespace Couchbase.UnitTests.Core.IO.Authentication.X509
             var newMockFactory = new Mock<ICertificateFactory>();
             newMockFactory.Setup(x => x.GetCertificates()).Returns(newCertificates);
 
-            _mockCertificateFactory.Setup(x => x.GetCertificates()).Returns(originalCertificates);
+            var refreshCallCount = 0;
+            var refreshCalledTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _mockCertificateFactory.Setup(x => x.GetCertificates())
+                .Returns(originalCertificates)
+                .Callback(() =>
+                {
+                    // Track calls from RefreshCertificates (not initial GetCertificates)
+                    if (++refreshCallCount >= 2)
+                        refreshCalledTcs.TrySetResult(true);
+                });
 
             var factory = new DelegatingCertificateFactory(_mockCertificateFactory.Object);
 
             // Assert initial state
             Assert.False(factory.HasUpdates);
 
+#pragma warning disable CS0618 // Type or member is obsolete
             var clusterOptions = new ClusterOptions().WithX509CertificateFactory(factory);
+#pragma warning restore CS0618 // Type or member is obsolete
 
             var expiresIn = TimeSpan.FromMilliseconds(2);
             using (var timer = new Timer(factory.RefreshCertificates, expiresIn, TimeSpan.Zero,
                        TimeSpan.FromMilliseconds(10)))
             {
-                await Task.Delay(15);
+                // Wait for timer to fire and call RefreshCertificates at least once
+                // (RefreshCertificates calls _certificateFactory.GetCertificates internally)
+                var completedTask = await Task.WhenAny(refreshCalledTcs.Task, Task.Delay(TimeSpan.FromSeconds(30)));
+                Assert.True(completedTask == refreshCalledTcs.Task, "Timer should have fired and called RefreshCertificates");
 
-                // Act - call GetCertificates to set HasUpdates to true
+                // Now call GetCertificates - since cache is empty, this sets HasUpdates = true
                 factory.GetCertificates();
-                Assert.True(factory.HasUpdates);
+
+                // Check HasUpdates immediately after GetCertificates (before timer can reset it)
+                // Note: There's still a small race window, but it's much smaller than polling
+                Assert.True(factory.HasUpdates, "Expected HasUpdates to be true after GetCertificates");
             }
         }
 

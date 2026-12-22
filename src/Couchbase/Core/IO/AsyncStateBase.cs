@@ -98,6 +98,7 @@ namespace Couchbase.Core.IO
             }
             else
             {
+                Operation.MarkResponseReceived();
                 SendResponse(in response);
             }
 
@@ -119,6 +120,8 @@ namespace Couchbase.Core.IO
             var response = MemoryPool<byte>.Shared.RentAndSlice(24);
             var responseSpan = response.Memory.Span;
 
+            // Pooled memory can hold old bytes, which would be read as the lengths in the header.
+            responseSpan.Clear();
             ByteConverter.FromUInt32(opaque, responseSpan.Slice(HeaderOffsets.Opaque));
             ByteConverter.FromInt16((short)status, responseSpan.Slice(HeaderOffsets.Status));
 
@@ -158,10 +161,13 @@ namespace Couchbase.Core.IO
             {
                 state.Operation.HandleOperationCompleted(in state._response);
             }
-            catch
+            catch (Exception ex)
             {
                 state._response.Dispose();
-                throw;
+
+                // Never rethrow: this runs on a thread-pool thread, where an unhandled exception ends the process.
+                // Fail the operation instead. If it has already completed, there is nothing left to report to.
+                state.Operation.TrySetException(ex);
             }
             finally
             {

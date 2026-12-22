@@ -13,34 +13,27 @@ using Xunit.Abstractions;
 namespace Couchbase.Stellar.CombinationTests.Management;
 
 [Collection(StellarTestCollection.Name)]
-public class StellarQueryIndexManagementTests
+public class StellarQueryIndexManagementTests(
+    StellarFixture fixture,
+    ITestOutputHelper outputHelper)
 {
-    private readonly ITestOutputHelper _outputHelper;
-    private StellarFixture _fixture;
-    private ConsistencyUtils _utils;
-    public StellarQueryIndexManagementTests(StellarFixture fixture, ITestOutputHelper outputHelper)
-    {
-        _fixture = fixture;
-        _outputHelper = outputHelper;
-        _utils = new ConsistencyUtils(fixture);
-    }
+    private readonly ConsistencyUtils _utils = new(fixture);
 
     [Fact]
     public async Task PrimaryIndexAlreadyExists()
     {
-        var cluster = _fixture.StellarCluster;
-        var bucketName = _fixture.DefaultBucket().Result.Name;
+        var cluster = fixture.StellarCluster;
 
         try
         {
-            await cluster.QueryIndexes.CreatePrimaryIndexAsync("default").ConfigureAwait(false);
+            await cluster.QueryIndexes.CreatePrimaryIndexAsync("default");
             var exception = await Record.ExceptionAsync(() => cluster.QueryIndexes.CreatePrimaryIndexAsync("default"))
-                .ConfigureAwait(false);
+                ;
             Assert.IsType<CollectionExistsException>(exception);
         }
         catch (IndexExistsException)
         {
-            await cluster.QueryIndexes.DropPrimaryIndexAsync("default").ConfigureAwait(false);
+            await cluster.QueryIndexes.DropPrimaryIndexAsync("default");
             Assert.True(true);
         }
     }
@@ -48,24 +41,25 @@ public class StellarQueryIndexManagementTests
     [Fact]
     public async Task CreateAndDropIndex()
     {
-        var cluster = _fixture.StellarCluster;
-        var bucketName = _fixture.DefaultBucket().Result.Name;
+        var cluster = fixture.StellarCluster;
+        var bucket = await fixture.DefaultBucket();
+        var bucketName = bucket.Name;
 
         const string indexName = "indexmgr_test";
         try
         {
             await cluster.QueryIndexes.CreateIndexAsync(
-                bucketName, indexName, new[] { "type" }).ConfigureAwait(false);
+                bucketName, indexName, ["type"]);
         }
         catch (IndexExistsException)
         {
-            _outputHelper.WriteLine("IndexExistsException.  Maybe from a previous run.  Skipping.");
+            outputHelper.WriteLine("IndexExistsException.  Maybe from a previous run.  Skipping.");
         }
 
         bool failedCleanup = false;
         try
         {
-            await cluster.QueryIndexes.BuildDeferredIndexesAsync(bucketName).ConfigureAwait(false);
+            await cluster.QueryIndexes.BuildDeferredIndexesAsync(bucketName);
 
             using var cts = new CancellationTokenSource(10000);
 
@@ -76,11 +70,11 @@ public class StellarQueryIndexManagementTests
         {
             try
             {
-                await cluster.QueryIndexes.DropIndexAsync(bucketName, indexName).ConfigureAwait(false);
+                await cluster.QueryIndexes.DropIndexAsync(bucketName, indexName);
             }
             catch (Exception e)
             {
-                _outputHelper.WriteLine($"Failure during cleanup: {e}");
+                outputHelper.WriteLine($"Failure during cleanup: {e}");
                 failedCleanup = true;
             }
         }
@@ -91,51 +85,51 @@ public class StellarQueryIndexManagementTests
     [Fact]
     public async Task CreateAndDropCollectionIndex()
     {
-        var cluster = _fixture.StellarCluster;
-        var bucketName = _fixture.DefaultBucket().Result.Name;
-        var collectionManager = _fixture.DefaultBucket().Result.Collections;
+        var bucket = await fixture.DefaultBucket();
+        var collectionManager = bucket.Collections;
 
         var scopeName = Guid.NewGuid().ToString();
         var collectionName = Guid.NewGuid().ToString();
-        var collectionSpec = new CollectionSpec(scopeName, collectionName);
 
         try
         {
             await collectionManager.CreateScopeAsync(scopeName);
-            await _utils.WaitUntilScopeIsPresent(scopeName).ConfigureAwait(false);
-            await collectionManager.CreateCollectionAsync(collectionSpec);
-            await _utils.WaitUntilCollectionIsPresent(collectionName, scopeName: scopeName).ConfigureAwait(false);
-
+            await _utils.WaitUntilScopeIsPresent(scopeName);
+            await collectionManager.CreateCollectionAsync(scopeName, collectionName, new CreateCollectionSettings());
+            await _utils.WaitUntilCollectionIsPresent(collectionName, scopeName: scopeName);
 
             const string indexName = "indexmgr_test_collection";
             try
             {
-                await cluster.QueryIndexes.CreateIndexAsync(bucketName, indexName, new[] { "type" }, new CreateQueryIndexOptions().ScopeName(scopeName).CollectionName(collectionName)).ConfigureAwait(false);
+                var collection = await fixture.DefaultCollection();
+                await collection.QueryIndexes.CreateIndexAsync(indexName, ["type"], new CreateQueryIndexOptions());
             }
             catch (IndexExistsException)
             {
-                _outputHelper.WriteLine("IndexExistsException.  Maybe from a previous run.  Skipping.");
+                outputHelper.WriteLine("IndexExistsException.  Maybe from a previous run.  Skipping.");
             }
 
             var failedCleanup = false;
             try
             {
-                await cluster.QueryIndexes.BuildDeferredIndexesAsync(bucketName, new BuildDeferredQueryIndexOptions().ScopeName(scopeName).CollectionName(collectionName)).ConfigureAwait(false);
-
+                var collection = await fixture.DefaultCollection();
+                await collection.QueryIndexes.BuildDeferredIndexesAsync(
+                    new BuildDeferredQueryIndexOptions());
                 using var cts = new CancellationTokenSource(10000);
 
-                var getIndexes = await cluster.QueryIndexes.GetAllIndexesAsync(bucketName, new GetAllQueryIndexOptions().ScopeName(scopeName).CollectionName(collectionName));
+                var getIndexes = await collection.QueryIndexes.GetAllIndexesAsync(new GetAllQueryIndexOptions());
                 Assert.Contains(indexName, getIndexes.Select(idx => idx.Name));
             }
             finally
             {
                 try
                 {
-                    await cluster.QueryIndexes.DropIndexAsync(bucketName, indexName, new DropQueryIndexOptions().ScopeName(scopeName).CollectionName(collectionName)).ConfigureAwait(false);
+                    var collection = await fixture.DefaultCollection();
+                    await collection.QueryIndexes.DropIndexAsync(indexName, new DropQueryIndexOptions());
                 }
                 catch (Exception e)
                 {
-                    _outputHelper.WriteLine($"Failure during cleanup: {e}");
+                    outputHelper.WriteLine($"Failure during cleanup: {e}");
                     failedCleanup = true;
                 }
             }
@@ -151,61 +145,52 @@ public class StellarQueryIndexManagementTests
     [Fact]
     public async Task GetAllIndexesReturnsIndexesOnDefaultCollection()
     {
-        var cluster = _fixture.StellarCluster;
-        var bucketName = _fixture.DefaultBucket().Result.Name;
-
-        var indexManager = cluster.QueryIndexes;
+        var collection = await fixture.DefaultCollection();
+        var indexManager = collection.QueryIndexes;
 
         try
         {
-            await indexManager.CreatePrimaryIndexAsync(bucketName).ConfigureAwait(false);
+            await indexManager.CreatePrimaryIndexAsync(new CreatePrimaryQueryIndexOptions());
         }
         catch (IndexExistsException)
         {
             //do nothing
         }
 
-        var allIndexes = await indexManager.GetAllIndexesAsync(bucketName).ConfigureAwait(false);
+        var allIndexes = await indexManager.GetAllIndexesAsync(new  GetAllQueryIndexOptions());
         Assert.Single(allIndexes);
 
-        allIndexes = await indexManager.GetAllIndexesAsync(bucketName,
-            options => options.ScopeName("_default")).ConfigureAwait(false);
+        allIndexes = await indexManager.GetAllIndexesAsync(new GetAllQueryIndexOptions());
         Assert.Single(allIndexes);
 
-        allIndexes = await indexManager.GetAllIndexesAsync(bucketName,
-           options =>
-           {
-               options.ScopeName("_default");
-               options.CollectionName("_default");
-           }).ConfigureAwait(false);
+        allIndexes = await indexManager.GetAllIndexesAsync(new GetAllQueryIndexOptions());
         Assert.Single(allIndexes);
 
-        await indexManager.DropPrimaryIndexAsync(bucketName).ConfigureAwait(false);
+        await indexManager.DropPrimaryIndexAsync(new  DropPrimaryQueryIndexOptions());
     }
 
     [Fact]
     public async Task CreateIndexWithMissingField()
     {
-        var cluster = _fixture.StellarCluster;
-        var bucket = await _fixture.DefaultBucket();
-        var indexManager = cluster.QueryIndexes;
+        var cluster = fixture.StellarCluster;
+        var bucket = await fixture.DefaultBucket();
 
         const string indexName = "idxCreateIndexWithMissingField_test";
         try
         {
             //CREATE INDEX idx4 ON default(age MISSING, body)
             await cluster.QueryIndexes.CreateIndexAsync(
-                bucket.Name, indexName, new[] { "age INCLUDE MISSING", "body" }).ConfigureAwait(false);
+                bucket.Name, indexName, new[] { "age INCLUDE MISSING", "body" });
         }
         catch (IndexExistsException)
         {
-            _outputHelper.WriteLine("IndexExistsException.  Maybe from a previous run.  Skipping.");
+            outputHelper.WriteLine("IndexExistsException.  Maybe from a previous run.  Skipping.");
         }
 
         bool failedCleanup = false;
         try
         {
-            await cluster.QueryIndexes.BuildDeferredIndexesAsync(bucket.Name).ConfigureAwait(false);
+            await cluster.QueryIndexes.BuildDeferredIndexesAsync(bucket.Name);
 
             using var cts = new CancellationTokenSource(10000);
 
@@ -216,11 +201,11 @@ public class StellarQueryIndexManagementTests
         {
             try
             {
-                await cluster.QueryIndexes.DropIndexAsync(bucket.Name, indexName).ConfigureAwait(false);
+                await cluster.QueryIndexes.DropIndexAsync(bucket.Name, indexName);
             }
             catch (Exception e)
             {
-                _outputHelper.WriteLine($"Failure during cleanup: {e}");
+                outputHelper.WriteLine($"Failure during cleanup: {e}");
                 failedCleanup = true;
             }
         }

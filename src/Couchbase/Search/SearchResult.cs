@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Net;
+using System.Text.Json.Serialization;
 using Couchbase.Core.Retry;
 using Newtonsoft.Json;
 
@@ -34,18 +35,21 @@ namespace Couchbase.Search
         /// The rows returned by the search request.
         /// </summary>
         [JsonProperty("hits")]
+        [JsonPropertyName("hits")]
         public IList<ISearchQueryRow> Hits { get; internal set; }
 
         /// <summary>
         /// The facets for the result.
         /// </summary>
         [JsonProperty("facets")]
+        [JsonPropertyName("facets")]
         public IDictionary<string, IFacetResult> Facets { get; internal set; }
 
         /// <summary>
         /// The search result metadata.
         /// </summary>
         [JsonProperty("metaData")]
+        [JsonPropertyName("metaData")]
         public MetaData MetaData { get; }
 
         /// <summary>
@@ -71,7 +75,7 @@ namespace Couchbase.Search
             }
         }
 
-        public RetryReason RetryReason { get; private set; } = RetryReason.NoRetry;
+        public RetryReason RetryReason { get; internal set; } = RetryReason.NoRetry;
 
         public Exception NoRetryException { get; set; }
 

@@ -1,5 +1,6 @@
 
 using System;
+using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,10 +11,12 @@ using Couchbase.IntegrationTests.Utils;
 using Couchbase.KeyValue;
 using Couchbase.KeyValue.RangeScan;
 using Couchbase.Query;
+using Couchbase.Test.Common.Fixtures;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Xunit;
 using Xunit.Abstractions;
+#pragma warning disable CS0618 // Type or member is obsolete
 
 namespace Couchbase.IntegrationTests
 {
@@ -31,37 +34,37 @@ namespace Couchbase.IntegrationTests
         [Fact]
         public async Task Test_Open_More_Than_One_Bucket()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
             var key = Guid.NewGuid().ToString();
 
-            var bucket1 = await cluster.BucketAsync("travel-sample").ConfigureAwait(false);
+            var bucket1 = await cluster.BucketAsync("travel-sample");
             Assert.NotNull(bucket1);
 
-            var bucket2 = await cluster.BucketAsync("default").ConfigureAwait(false);
+            var bucket2 = await cluster.BucketAsync("default");
             Assert.NotNull(bucket2);
 
             try
             {
                 var result1 = await (await bucket1.DefaultCollectionAsync()).InsertAsync(key, new {Whoah = "buddy!"})
-                    .ConfigureAwait(false);
+                    ;
 
                 var result2 = await (await bucket2.DefaultCollectionAsync()).InsertAsync(key, new {Whoah = "buddy!"})
-                    .ConfigureAwait(false);
+                    ;
             }
             finally
             {
-                await (await bucket1.DefaultCollectionAsync()).RemoveAsync(key).ConfigureAwait(false);
-                await (await bucket2.DefaultCollectionAsync()).RemoveAsync(key).ConfigureAwait(false);
+                await (await bucket1.DefaultCollectionAsync()).RemoveAsync(key);
+                await (await bucket2.DefaultCollectionAsync()).RemoveAsync(key);
             }
         }
 
         [Fact]
         public async Task Test_Query_With_Positional_Parameters()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
 
             var result = await cluster.QueryAsync<dynamic>("SELECT x.* FROM `default` WHERE x.Type=$1",
-                options => { options.Parameter("foo"); }).ConfigureAwait(true);
+                options => { options.Parameter("foo"); });
 
             await foreach (var row in result)
             {
@@ -73,10 +76,10 @@ namespace Couchbase.IntegrationTests
         [Fact]
         public async Task Test_Query2()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
 
             var result = await cluster.QueryAsync<dynamic>("SELECT * FROM `default` WHERE type=$name;",
-                options => { options.Parameter("name", "person"); }).ConfigureAwait(false);
+                options => { options.Parameter("name", "person"); });
 
             await foreach (var o in result)
             {
@@ -89,13 +92,32 @@ namespace Couchbase.IntegrationTests
         public async Task Test_Views()
         {
             var cluster = _fixture.Cluster;
-            var bucket = await cluster.BucketAsync("beer-sample").ConfigureAwait(false);
+            var bucket = await cluster.BucketAsync("beer-sample");
 
-            var results = await bucket.ViewQueryAsync<object, object>("beer", "brewery_beers").ConfigureAwait(false);
+            var results = await bucket.ViewQueryAsync<object, object>("beer", "brewery_beers");
             await foreach (var result in results)
             {
                 _outputHelper.WriteLine($"id={result.Id},key={result.Key},value={result.Value}");
             }
+        }
+
+        [CouchbaseVersionDependentTheory(MinVersion = "6.5.0")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Test_ConnectAsync_Cancellation(bool enableDnsSrv)
+        {
+            await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+            {
+                using var cts = new CancellationTokenSource();
+                cts.CancelAfter(10);
+
+                using var cluster = await Cluster.ConnectAsync("couchbase://invalidhost",
+                    options => {
+                        options.WithCredentials("invaliduser", "invalidpassword");
+                        options.EnableDnsSrvResolution = enableDnsSrv;
+                    },
+                    cts.Token);
+            });
         }
 
         [CouchbaseVersionDependentFact(MinVersion = "6.5.0")]
@@ -104,15 +126,15 @@ namespace Couchbase.IntegrationTests
             var cluster = _fixture.Cluster;
 
             // To test properly, start this test without any nodes running.
-            await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(120)).ConfigureAwait(false);
+            await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(120));
         }
 
         [Fact]
         public async Task Test_WaitUntilReadyAsync_Bucket()
         {
             var cluster = _fixture.Cluster;
-            var defaultBucket = await cluster.BucketAsync("default").ConfigureAwait(false);
-            await defaultBucket.WaitUntilReadyAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            var defaultBucket = await cluster.BucketAsync("default");
+            await defaultBucket.WaitUntilReadyAsync(TimeSpan.FromSeconds(10));
         }
 
         [CouchbaseVersionDependentTheory(MinVersion = "6.5.0")]
@@ -128,13 +150,13 @@ namespace Couchbase.IntegrationTests
                 ExplicitServiceTypes = serviceTypes
             };
 
-            await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(10), options).ConfigureAwait(false);
+            await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(10), options);
         }
 
         [Fact]
         public async Task Test_Default_Scope_Collection_Async()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
             var bucket = await cluster.BucketAsync("default");
 
             var scope = await bucket.DefaultScopeAsync();
@@ -167,7 +189,9 @@ namespace Couchbase.IntegrationTests
             // default without overriding any callbacks.
             {
                 // Initialize the Connection
+#pragma warning disable CS0618 // Type or member is obsolete
                 var opts = new ClusterOptions().WithCredentials(username, password);
+#pragma warning restore CS0618 // Type or member is obsolete
                 opts.EnableTls = true;
                 opts.ForceIpAsTargetHost = false;
 
@@ -223,9 +247,11 @@ namespace Couchbase.IntegrationTests
             // If a callback is specified, default certificates should not be used.
            {
                 // Initialize the Connection
+#pragma warning disable CS0618 // Type or member is obsolete
                 var opts = new ClusterOptions().WithCredentials(username, password);
                 opts.EnableTls = true;
                 opts.KvCertificateCallbackValidation = (a, b, c, d) => false;
+#pragma warning restore CS0618 // Type or member is obsolete
 
                 var cluster = await Cluster.ConnectAsync( endpoint, opts);
 
@@ -243,9 +269,11 @@ namespace Couchbase.IntegrationTests
             // If a query callback is specified but KV is not, KV should still work.
             {
                 // Initialize the Connection
+#pragma warning disable CS0618 // Type or member is obsolete
                 var opts = new ClusterOptions().WithCredentials(username, password);
                 opts.EnableTls = true;
                 opts.HttpCertificateCallbackValidation = (a, b, c, d) => false;
+#pragma warning restore CS0618 // Type or member is obsolete
 
                 var cluster = await Cluster.ConnectAsync( endpoint, opts);
                 var bucket = await cluster.BucketAsync(bucketName);
@@ -290,6 +318,7 @@ namespace Couchbase.IntegrationTests
             // default without overriding any callbacks.
             {
                 // Initialize the Connection
+#pragma warning disable CS0618 // Type or member is obsolete
                 var opts = new ClusterOptions().WithCredentials(username, password);
                 opts.EnableTls = true;
                 opts.ForceIpAsTargetHost = false;
@@ -297,8 +326,14 @@ namespace Couchbase.IntegrationTests
                 opts.HttpIgnoreRemoteCertificateMismatch = false;
                 X509Certificate2[] certs = new X509Certificate2[1];
                 const string capemPath = "/Users/michaelreiche/ca.pem";
+
+#if NET10_0_OR_GREATER
+                certs[0] = X509CertificateLoader.LoadCertificateFromFile(capemPath);
+#else
                 certs[0] = new X509Certificate2(capemPath);
+#endif
                 opts.WithX509CertificateFactory(CertificateFactory.FromCertificates(certs));
+#pragma warning restore CS0618 // Type or member is obsolete
 
                 IServiceCollection serviceCollection = new ServiceCollection();
                 serviceCollection.AddLogging(builder => builder
@@ -311,7 +346,7 @@ namespace Couchbase.IntegrationTests
                 opts.WithLogging(loggerFactory);
 
                 var cluster =
-                    await Couchbase.Cluster.ConnectAsync("couchbases://" + endpoint, opts);
+                    await Cluster.ConnectAsync("couchbases://" + endpoint, opts);
 
                 await cluster.WaitUntilReadyAsync(TimeSpan.FromSeconds(5));
                 var bucket = await cluster.BucketAsync(bucketName);
@@ -335,7 +370,7 @@ namespace Couchbase.IntegrationTests
         [Fact]
         public async Task Test_Default_Scope_Collection_Legacy()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
             var bucket = await cluster.BucketAsync("default");
 
             var scope = bucket.DefaultScope();
@@ -348,7 +383,7 @@ namespace Couchbase.IntegrationTests
         [Fact]
         public async Task Test_Default_Open_Collection_From_Scope_Async()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
             var bucket = await cluster.BucketAsync("default");
 
             var scope = await bucket.DefaultScopeAsync();
@@ -361,7 +396,7 @@ namespace Couchbase.IntegrationTests
         [Fact]
         public async Task Test_Default_Open_Collection_From_Scope_Legacy()
         {
-            var cluster = await _fixture.GetCluster().ConfigureAwait(false);
+            var cluster = await _fixture.GetCluster();
             var bucket = await cluster.BucketAsync("default");
 
             var scope = bucket.DefaultScope();

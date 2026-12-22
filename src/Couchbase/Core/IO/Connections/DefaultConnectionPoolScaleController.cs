@@ -14,7 +14,7 @@ namespace Couchbase.Core.IO.Connections
     /// </summary>
     internal class DefaultConnectionPoolScaleController : IConnectionPoolScaleController
     {
-        private readonly IRedactor _redactor;
+        private readonly Redactor _redactor;
         private readonly ILogger<DefaultConnectionPoolScaleController> _logger;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
@@ -40,7 +40,7 @@ namespace Couchbase.Core.IO.Connections
         /// </remarks>
         public int BackPressureThreshold { get; set; } = 8;
 
-        public DefaultConnectionPoolScaleController(IRedactor redactor, ILogger<DefaultConnectionPoolScaleController> logger)
+        public DefaultConnectionPoolScaleController(Redactor redactor, ILogger<DefaultConnectionPoolScaleController> logger)
         {
             _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -59,6 +59,14 @@ namespace Couchbase.Core.IO.Connections
             _logger.LogDebug(
                 "Starting connection pool monitor on {endpoint}, idle timeout {idleTimeout}, back pressure threshold {backPressureThreshold}",
                 _redactor.SystemData(_connectionPool.EndPoint), IdleConnectionTimeout, BackPressureThreshold);
+
+            // A pool can start the controller from its refill loop, which already suppresses the flow.
+            // Suppressing twice on one thread throws.
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                Task.Run(MonitorAsync, _cts.Token);
+                return;
+            }
 
             using (ExecutionContext.SuppressFlow())
             {
@@ -115,7 +123,7 @@ namespace Couchbase.Core.IO.Connections
 
                 if (connectionPool.GetConnections().Any(p => p.IdleTime >= IdleConnectionTimeout))
                 {
-                    _logger.LogInformation(
+                    _logger.LogDebug(
                         "Detected idle connections, scaling down connection pool {endpoint}",
                         _redactor.SystemData(connectionPool.EndPoint));
 
@@ -133,7 +141,7 @@ namespace Couchbase.Core.IO.Connections
                 // We should scale up
                 // We'll reevaluate on the next cycle if we need to scale up more.
 
-                _logger.LogInformation(
+                _logger.LogDebug(
                     "Detected connection less than minimum, scaling up connection pool {endpoint}",
                      _redactor.SystemData(connectionPool.EndPoint));
                 await connectionPool.ScaleAsync(connectionPool.MinimumSize - size).ConfigureAwait(false);
@@ -153,7 +161,7 @@ namespace Couchbase.Core.IO.Connections
                     // We should scale up
                     // We'll reevaluate on the next cycle if we need to scale up more.
 
-                    _logger.LogInformation(
+                    _logger.LogDebug(
                         "Detected {count} back pressure, scaling up connection pool {endpoint}",
                         backPressure, _redactor.SystemData(connectionPool.EndPoint));
                     await connectionPool.ScaleAsync(1).ConfigureAwait(false);

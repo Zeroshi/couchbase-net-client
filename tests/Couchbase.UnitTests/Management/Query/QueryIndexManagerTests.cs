@@ -7,7 +7,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
 using Couchbase.Core.Configuration.Server;
-using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.IO.Serializers;
@@ -32,7 +31,7 @@ namespace Couchbase.UnitTests.Management.Query
         [Fact]
         public void When_NotConnected_QueryIndexManager_Throws_NodeUnavailableException()
         {
-            var clusterContext = new ClusterContext();
+            var clusterContext = new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password"));
             var serviceUriProvider = new ServiceUriProvider(clusterContext);
             Assert.Throws<ServiceNotAvailableException>(() => serviceUriProvider.GetRandomQueryUri());
         }
@@ -40,11 +39,39 @@ namespace Couchbase.UnitTests.Management.Query
         [Fact]
         public async Task Test_GetAllIndexesAsync()
         {
-            using var response = ResourceHelper.ReadResourceAsStream(@"Documents\Query\Management\query-index-partition-response.json");
+#if NET8_0_OR_GREATER
+            await using var response =
+                ResourceHelper.ReadResourceAsStream(
+                    @"Documents\Query\Management\query-index-partition-response.json");
+#else
+            using var response =
+                ResourceHelper.ReadResourceAsStream(
+                    @"Documents\Query\Management\query-index-partition-response.json");
+#endif
 
             var buffer = new byte[response.Length];
-            response.Read(buffer, 0, buffer.Length);
+            await response.ReadExactlyAsync(buffer, 0, buffer.Length);
 
+            var client = CreateQueryClient(buffer);
+
+            var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
+                new Redactor(RedactionLevel.None));
+
+            var result =  await manager.GetAllIndexesAsync("default");
+
+            var queryIndices = result as QueryIndex[] ?? result.ToArray();
+            var rowWithPartition = queryIndices.FirstOrDefault(x => x.Partition == "HASH(`_type`)");
+            Assert.NotNull(rowWithPartition);
+
+            var rowWithCondition = queryIndices.FirstOrDefault(x => x.Condition == "(`_type` = \"User\")");
+            Assert.NotNull(rowWithCondition);
+
+            var rowWithIndexKey = queryIndices.FirstOrDefault(x=>x.IndexKey.Contains("`airportname`"));
+            Assert.Equal("`airportname`", rowWithIndexKey.IndexKey.First());
+        }
+
+        private static QueryClient CreateQueryClient(byte[] buffer)
+        {
             var handlerMock = new Mock<HttpMessageHandler>();
             handlerMock.Protected().Setup<Task<HttpResponseMessage>>(
                 "SendAsync",
@@ -77,27 +104,34 @@ namespace Couchbase.UnitTests.Management.Query
                 .Setup(m => m.GetRandomQueryUri())
                 .Returns(new Uri("http://localhost:8093"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomQueryNode())
+                .Setup(m => m.GetRandomQueryNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var serializer = new DefaultSerializer();
             var client = new QueryClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
-                NullFallbackTypeSerializerProvider.Instance, new Mock<ILogger<QueryClient>>().Object, NoopRequestTracer.Instance, new Mock<AppTelemetryCollector>().Object);
+                NullFallbackTypeSerializerProvider.Instance, new Mock<ILogger<QueryClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
-            var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+            return client;
+        }
 
-            var result =  await manager.GetAllIndexesAsync("default");
+        // RFC 67: query index manager spans carry the query service.
+        [Fact]
+        public async Task GetAllIndexesAsync_Span_Has_Query_Service()
+        {
+            var span = new Mock<IRequestSpan> { DefaultValue = DefaultValue.Mock };
+            span.Setup(x => x.CanWrite).Returns(true);
+            span.Setup(x => x.SetAttribute(It.IsAny<string>(), It.IsAny<string>())).Returns(span.Object);
+            span.Setup(x => x.SetAttribute(It.IsAny<string>(), It.IsAny<bool>())).Returns(span.Object);
+            span.Setup(x => x.SetAttribute(It.IsAny<string>(), It.IsAny<uint>())).Returns(span.Object);
+            var tracer = new Mock<IRequestTracer>();
+            tracer.Setup(t => t.RequestSpan(It.IsAny<string>(), It.IsAny<IRequestSpan>())).Returns(span.Object);
 
-            var queryIndices = result as QueryIndex[] ?? result.ToArray();
-            var rowWithPartition = queryIndices.FirstOrDefault(x => x.Partition == "HASH(`_type`)");
-            Assert.NotNull(rowWithPartition);
+            var manager = new QueryIndexManager(CreateQueryClient(System.Text.Encoding.UTF8.GetBytes("{\"results\":[]}")),
+                new Mock<ILogger<QueryIndexManager>>().Object, new Redactor(RedactionLevel.None), tracer.Object);
 
-            var rowWithCondition = queryIndices.FirstOrDefault(x => x.Condition == "(`_type` = \"User\")");
-            Assert.NotNull(rowWithCondition);
+            await manager.GetAllIndexesAsync("default");
 
-            var rowWithIndexKey = queryIndices.FirstOrDefault(x=>x.IndexKey.Contains("`airportname`"));
-            Assert.Equal("`airportname`", rowWithIndexKey.IndexKey.First());
+            span.Verify(x => x.SetAttribute(OuterRequestSpans.Attributes.Service, "query"), Times.Once());
         }
 
         [Fact]
@@ -248,7 +282,7 @@ namespace Couchbase.UnitTests.Management.Query
             using var response = ResourceHelper.ReadResourceAsStream(@"Documents\Query\Management\query-create-primary-index-exists-5000.json");
 
             var buffer = new byte[response.Length];
-            response.Read(buffer, 0, buffer.Length);
+            response.ReadExactly(buffer, 0, buffer.Length);
 
             var handlerMock = new Mock<HttpMessageHandler>();
             handlerMock.Protected().Setup<Task<HttpResponseMessage>>(
@@ -276,15 +310,15 @@ namespace Couchbase.UnitTests.Management.Query
                 .Setup(m => m.GetRandomQueryUri())
                 .Returns(new Uri("http://localhost:8093"));
             mockServiceUriProvider
-                .Setup(m => m.GetRandomQueryNode())
+                .Setup(m => m.GetRandomQueryNode(It.IsAny<System.Collections.Generic.IList<System.Uri>>()))
                 .Returns(nodeMock.Object);
 
             var serializer = new DefaultSerializer();
             var client = new QueryClient(httpClientFactory, mockServiceUriProvider.Object, serializer,
-                NullFallbackTypeSerializerProvider.Instance, new Mock<ILogger<QueryClient>>().Object, NoopRequestTracer.Instance, new Mock<IAppTelemetryCollector>().Object);
+                NullFallbackTypeSerializerProvider.Instance, new Mock<ILogger<QueryClient>>().Object, NoopRequestTracer.Instance, TestRedactor.None);
 
             return new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
         }
 
         //Check that query_context is not present in QueryIndexManager
@@ -293,7 +327,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
            await manager.BuildDeferredIndexesAsync("travel-sample");
 
@@ -305,7 +339,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
             await manager.CreateIndexAsync("travel-sample", "index1", new[] { "field1" });
 
@@ -317,7 +351,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
             await manager.DropIndexAsync("travel-sample", "index1");
 
@@ -329,7 +363,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
             await manager.CreatePrimaryIndexAsync("travel-sample");
 
@@ -341,7 +375,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
             await manager.DropPrimaryIndexAsync("travel-sample");
 
@@ -354,7 +388,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
             try
             {
@@ -372,7 +406,7 @@ namespace Couchbase.UnitTests.Management.Query
         {
             var client = new FakeQueryClient();
             var manager = new QueryIndexManager(client, new Mock<ILogger<QueryIndexManager>>().Object,
-                new Redactor(new TypedRedactor(RedactionLevel.None)));
+                new Redactor(RedactionLevel.None));
 
             await manager.GetAllIndexesAsync("travel-sample");
 
@@ -387,7 +421,7 @@ namespace Couchbase.UnitTests.Management.Query
             }
 
             public DateTime? LastActivity { get; }
-            public Task<IQueryResult<T>> QueryAsync<T>(string statement, QueryOptions options)
+            public Task<IQueryResult<T>> QueryAsync<T>(string statement, QueryOptions options, IRequest? request = null)
             {
                 options.Statement("SELECT 1;");
                 FormValues = options.GetFormValues();
@@ -411,7 +445,7 @@ namespace Couchbase.UnitTests.Management.Query
 
             public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = new CancellationToken())
             {
-                return _rows.ToAsyncEnumerable().GetAsyncEnumerator();
+                return _rows.ToAsyncEnumerable().GetAsyncEnumerator(cancellationToken);
             }
             public RetryReason RetryReason { get; }
             public IAsyncEnumerable<T> Rows => this;

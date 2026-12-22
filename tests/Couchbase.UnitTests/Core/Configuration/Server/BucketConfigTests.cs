@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Threading;
@@ -42,7 +43,7 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         {
             var config1 = ResourceHelper.ReadResource(@"Documents\Configs\private-link.json",
                 InternalSerializationContext.Default.BucketConfig);
-            config1.NetworkResolution = "external";
+            config1.ApplyNetwork(NetworkResolution.External);
 
             Assert.Contains("11209", config1.VBucketServerMap.ServerList[0]);
             Assert.Contains("11210", config1.VBucketServerMap.ServerList[1]);
@@ -201,67 +202,59 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         [Theory]
         [InlineData(@"Documents\Configs\rev92-single-node.json", @"Documents\Configs\rev94.json")]
         [InlineData(@"Documents\Configs\rev96.json", @"Documents\Configs\rev98-single-node.json")]
-        public Task Test_Filter_Removed_Nodes(string oldConfigPath, string newConfigPath)
+        public async Task Test_Filter_Removed_Nodes(string oldConfigPath, string newConfigPath)
         {
             var oldConfig = ResourceHelper.ReadResource(oldConfigPath, InternalSerializationContext.Default.BucketConfig);
             var newConfig = ResourceHelper.ReadResource(newConfigPath, InternalSerializationContext.Default.BucketConfig);
 
-            var options = new ClusterOptions();
-            var bucketNodes = new ConcurrentDictionary<HostEndpointWithPort, IClusterNode>();
-            var context = new ClusterContext(new CancellationTokenSource(), options);
+            var options = new ClusterOptions().WithPasswordAuthentication("username", "password");
+            ClusterContext context = null;
+            var factory = new Mock<IClusterNodeFactory>();
+            factory.Setup(f => f.CreateClusterNode(It.IsAny<HostEndpointWithPort>(), It.IsAny<NodeAdapter>()))
+                .Returns((HostEndpointWithPort endPoint, NodeAdapter nodeAdapter) => CreateNode(context!, endPoint, nodeAdapter));
+            factory.Setup(f => f.CreateBucketNode(It.IsAny<HostEndpointWithPort>(), It.IsAny<NodeAdapter>(),
+                    It.IsAny<IBucket>()))
+                .Returns((HostEndpointWithPort endPoint, NodeAdapter nodeAdapter, IBucket owner) =>
+                {
+                    var node = CreateNode(context!, endPoint, nodeAdapter);
+                    node.Owner = owner;
+                    return node;
+                });
+            options.AddClusterService(factory.Object);
+            using var ownedContext = new ClusterContext(new CancellationTokenSource(), options);
+            context = ownedContext;
 
-            var ipEndpointService = context.ServiceProvider.GetRequiredService<IIpEndPointService>();
+            var bucket = new Mock<BucketBase> { CallBase = true };
+            bucket.SetupGet(b => b.Name).Returns(newConfig.Name);
 
             //load up the initial state after bootstrapping
             foreach (var server in oldConfig.GetNodes())
             {
-                var endPoint = HostEndpointWithPort.Create(server, options);
-                var clusterNode = new ClusterNode(context, new Mock<IConnectionPoolFactory>().Object,
-                    new Mock<ILogger<ClusterNode>>().Object,
-                    new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
-                    new Mock<ICircuitBreaker>().Object,
-                    new Mock<ISaslMechanismFactory>().Object,
-                    new TypedRedactor(RedactionLevel.None),
-                    endPoint,
-                    server,
-                    NoopRequestTracer.Instance,
-                    new Mock<IOperationConfigurator>().Object)
-                {
-                    Owner = new FakeBucket("default", new ClusterOptions())
-                };
-
-                context.AddNode(clusterNode);
-                bucketNodes.TryAdd(endPoint, clusterNode);
+                var clusterNode = CreateNode(context, HostEndpointWithPort.Create(server, options), server);
+                clusterNode.Owner = bucket.Object;
+                bucket.Object.Nodes.Add(clusterNode);
             }
 
-            foreach (var nodesExt in newConfig.GetNodes())
-            {
-                var endPoint = HostEndpointWithPort.Create(nodesExt, options);
-                if (bucketNodes.ContainsKey(endPoint))
-                {
-                    continue;
-                }
+            await context.ProcessClusterMapAsync(bucket.Object, newConfig);
 
-                var clusterNode = new ClusterNode(context, new Mock<IConnectionPoolFactory>().Object,
-                    new Mock<ILogger<ClusterNode>>().Object,
-                    new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
-                    new Mock<ICircuitBreaker>().Object, new Mock<ISaslMechanismFactory>().Object,
-                    new TypedRedactor(RedactionLevel.None), endPoint, nodesExt,
-                    NoopRequestTracer.Instance,
-                    new Mock<IOperationConfigurator>().Object);
-
-                context.AddNode(clusterNode);
-                bucketNodes.TryAdd(endPoint, clusterNode);
-            }
-
-            context.PruneNodes(newConfig);
-
-            Assert.Equal(newConfig.NodesExt.Count, context.Nodes.Count);
-            return Task.CompletedTask;
+            Assert.Equal(newConfig.GetNodes().Count(n => n.IsKvNode), bucket.Object.Nodes.Count);
         }
 
+        private static ClusterNode CreateNode(ClusterContext context, HostEndpointWithPort endPoint, NodeAdapter nodeAdapter) =>
+            new(context, new Mock<IConnectionPoolFactory>().Object,
+                new Mock<ILogger<ClusterNode>>().Object,
+                new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
+                new Mock<ICircuitBreaker>().Object,
+                new Mock<ISaslMechanismFactory>().Object,
+                new Redactor(RedactionLevel.None),
+                endPoint,
+                nodeAdapter,
+                NoopRequestTracer.Instance,
+                new Mock<IOperationConfigurator>().Object,
+                new Mock<ILogger<KvConnectionInitializer>>().Object);
+
         [Fact]
-        public void When_NodesExt_Contains_Evicted_Node_It_Is_Removed()
+        public void When_NodesExt_Contains_Evicted_Node_It_Has_No_Kv()
         {
             //Arrange
 
@@ -276,9 +269,151 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
 
                 //Assert
 
-                Assert.Equal(3, nodes.Count);
+                // NCBC-2422: the evicted node is last in nodesExt, past the end of nodes (RFC 48).
+                Assert.Equal(4, nodes.Count);
+                Assert.Equal([true, true, true, false], nodes.ConvertAll(node => node.IsKvNode));
+                Assert.Equal("10.143.194.102", nodes[3].Hostname);
                 Assert.Equal(originalExtCount, config.NodesExt.Count);
             }
+        }
+
+        // NCBC-4444. serverList[i] is the node of nodesExt[i] (RFC 48), so each vBucket server takes the alternate
+        // address of its own node, also when its host name contains another node's host name.
+        [Theory]
+        [InlineData("10.0.0.1", "10.0.0.10", 11210, 11210)]
+        [InlineData("10.0.0.10", "10.0.0.1", 11210, 11210)]
+        [InlineData("127.0.0.1", "127.0.0.1", 12000, 12002)]
+        public void ApplyNetwork_External_EachServerTakesTheAlternateAddressOfItsOwnNode(string host0, string host1,
+            int kv0, int kv1)
+        {
+            var config = AlternateAddressConfig((host0, kv0, "ext-a", 31000), (host1, kv1, "ext-b", 31001));
+
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(NetworkResolution.External, config.NetworkResolution);
+            Assert.Equal(["ext-a:31000", "ext-b:31001"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void NetworkResolution_NewConfig_IsDefault()
+        {
+            Assert.Equal(NetworkResolution.Default, new BucketConfig().NetworkResolution);
+        }
+
+        [Fact]
+        public void ApplyNetwork_Default_StoresTheNameAndKeepsTheServerList()
+        {
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000), ("10.0.0.2", 11210, "ext-b", 31001));
+
+            config.ApplyNetwork(NetworkResolution.Default);
+
+            Assert.Equal(NetworkResolution.Default, config.NetworkResolution);
+            Assert.Equal(["10.0.0.1:11210", "10.0.0.2:11210"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void ApplyNetwork_External_NodeWithNoAlternateAddressKeepsTheServerText()
+        {
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000), ("10.0.0.2", 11210, "ext-b", 31001),
+                ("10.0.0.3", 11210, "ext-c", 31002));
+            config.NodesExt[1].AlternateAddresses = null;
+
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(["ext-a:31000", "10.0.0.2:11210", "ext-c:31002"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void ApplyNetwork_AlternateAddressWithNoPorts_UsesTheDefaultKvPort()
+        {
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000), ("10.0.0.2", 11210, "ext-b", 31001));
+            config.NodesExt[1].AlternateAddresses[NetworkResolution.External].Ports = null;
+
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(["ext-a:31000", "ext-b:11210"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void ApplyNetwork_NoKvPort_UsesTheTlsKvPort()
+        {
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000));
+            config.NodesExt[0].AlternateAddresses[NetworkResolution.External].Ports =
+                new Couchbase.Core.Configuration.Server.Services { KvSsl = 31207 };
+
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(["ext-a:31207"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void ApplyNetwork_CustomNetworkName_RewritesTheServerList()
+        {
+            const string network = "custom-net";
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000), ("10.0.0.2", 11210, "ext-b", 31001));
+            foreach (var nodeExt in config.NodesExt)
+            {
+                var external = nodeExt.AlternateAddresses[NetworkResolution.External];
+                nodeExt.AlternateAddresses = new Dictionary<string, ExternalAddressesConfig>
+                {
+                    [network] = new() { Hostname = "custom-" + external.Hostname, Ports = external.Ports }
+                };
+            }
+
+            config.ApplyNetwork(network);
+
+            Assert.Equal(network, config.NetworkResolution);
+            Assert.Equal(["custom-ext-a:31000", "custom-ext-b:31001"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void ApplyNetwork_MoreServersThanNodesExt_KeepsTheExtraServers()
+        {
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000));
+            config.VBucketServerMap.ServerList = ["10.0.0.1:11210", "10.0.0.2:11210"];
+
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(["ext-a:31000", "10.0.0.2:11210"], config.VBucketServerMap.ServerList);
+        }
+
+        [Fact]
+        public void ApplyNetwork_NoVBucketServerMap_StoresTheName()
+        {
+            var config = AlternateAddressConfig(("10.0.0.1", 11210, "ext-a", 31000));
+            config.VBucketServerMap = null;
+
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(NetworkResolution.External, config.NetworkResolution);
+        }
+
+        private static BucketConfig AlternateAddressConfig(
+            params (string Host, int Kv, string ExternalHost, int ExternalKv)[] nodes)
+        {
+            var config = new BucketConfig
+            {
+                Name = "default",
+                Nodes = [.. nodes.Select(n => new Node { Hostname = $"{n.Host}:8091" })],
+                NodesExt =
+                [
+                    .. nodes.Select(n => new NodesExt
+                    {
+                        Hostname = n.Host,
+                        Services = new Couchbase.Core.Configuration.Server.Services { Mgmt = 8091, Kv = n.Kv },
+                        AlternateAddresses = new Dictionary<string, ExternalAddressesConfig>
+                        {
+                            [NetworkResolution.External] = new()
+                            {
+                                Hostname = n.ExternalHost,
+                                Ports = new Couchbase.Core.Configuration.Server.Services { Kv = n.ExternalKv }
+                            }
+                        }
+                    })
+                ]
+            };
+            config.VBucketServerMap.ServerList = [.. nodes.Select(n => $"{n.Host}:{n.Kv}")];
+            return config;
         }
 
         [Fact]
@@ -286,7 +421,6 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         {
             var config = ResourceHelper.ReadResource(@"Documents\Configs\config-alternate-addresses.json",
                 InternalSerializationContext.Default.BucketConfig);
-            config.NetworkResolution = NetworkResolution.Auto;
 
             Assert.Equal(3, config.Nodes.Count);
             Assert.Equal(3, config.NodesExt.Count);
@@ -304,6 +438,7 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         {
             var config = ResourceHelper.ReadResource(@"Documents\Configs\config-alternate-addresses2.json",
                 InternalSerializationContext.Default.BucketConfig);
+            config.ApplyNetwork(NetworkResolution.External);
 
             var nodes = config.GetNodes();
             var nodesExt = config.NodesExt;
@@ -321,12 +456,11 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         [Theory]
         [InlineData(NetworkResolution.External, 32178, 31903)]
         [InlineData(NetworkResolution.Default, 8093, 18093)]
-        [InlineData(NetworkResolution.Auto, 32178, 31903)]
         public void Test_NetworkResolution(string networkResolution, int n1qlPort, int n1qlSslPort)
         {
             var config = ResourceHelper.ReadResource(@"Documents\Configs\missing-query.json",
-                InternalSerializationContext.Default.BucketConfig);
-            config.NetworkResolution = networkResolution;
+                InternalSerializationContext.Default.ClusterConfig);
+            config.ApplyNetwork(networkResolution);
 
             var nodes = config.GetNodes();
             var query = nodes.FirstOrDefault(x => x.IsQueryNode);
@@ -339,17 +473,16 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         [Fact]
         public void Test_MissingManagementNode()
         {
-            var clusterOptions = new ClusterOptions().WithConnectionString("couchbase://UNIT_TEST_NO_SUCH_HOST");
+            var clusterOptions = new ClusterOptions().WithConnectionString("couchbase://UNIT_TEST_NO_SUCH_HOST").WithPasswordAuthentication("username", "password");
             var config = ResourceHelper.ReadResource(@"Documents\Configs\missing-management.json",
-                InternalSerializationContext.Default.BucketConfig);
-            var clusterContext = new ClusterContext(new CancellationTokenSource(), new ClusterOptions());
-            clusterContext.GlobalConfig = config;
+                InternalSerializationContext.Default.ClusterConfig);
+            var clusterContext = new ClusterContext(new CancellationTokenSource(), new ClusterOptions().WithPasswordAuthentication("username", "password"));
+            clusterContext.Topology.GlobalConfig = config;
             Assert.Contains(config.NodesExt, n => n.Services.Mgmt == 0
                                                   && n.Services.MgmtSsl == 0);
 
-            foreach (var nodeExt in config.NodesExt)
+            foreach (var nodeAdapter in config.GetNodes())
             {
-                var nodeAdapter = new NodeAdapter(null, nodeExt, config);
                 var mockClusterNode = new Mock<IClusterNode>(MockBehavior.Strict);
                 mockClusterNode.SetupGet(x => x.NodesAdapter).Returns(nodeAdapter);
                 mockClusterNode.SetupGet(x => x.ManagementUri).Returns(nodeAdapter.GetManagementUri(clusterOptions));
@@ -367,20 +500,6 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
             {
                 Assert.NotNull(serviceUriProvider.GetRandomManagementUri());
             }
-        }
-
-        [Theory]
-        [InlineData(NetworkResolution.Auto, NetworkResolution.External, @"Documents\Configs\missing-query.json")]
-        [InlineData(NetworkResolution.External, NetworkResolution.External, @"Documents\Configs\missing-query.json")]
-        [InlineData(NetworkResolution.Auto, NetworkResolution.Default, @"Documents\Configs\config-integration-tests.json")]
-        public void Test_SetNetworkResolution(string networkResolution, string effectiveResolution, string configPath)
-        {
-            var options = new ClusterOptions {NetworkResolution = networkResolution};
-
-            var config = ResourceHelper.ReadResource(configPath, InternalSerializationContext.Default.BucketConfig);
-            config.SetEffectiveNetworkResolution(options);
-
-            Assert.Equal(effectiveResolution, options.EffectiveNetworkResolution);
         }
 
         [Fact]
@@ -539,31 +658,127 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
             Assert.Null(node3.AppTelemetryPath);
         }
 
-        [Fact]
-        public void Test_AppTelemetryPath_Random_Round_Robin()
-        {
-            var config = ResourceHelper.ReadResource(@"Documents\Configs\config-apptelemetry-multiple.json",
+        private static BucketConfig ReadAppTelemetryConfig() =>
+            ResourceHelper.ReadResource(@"Documents\Configs\config-apptelemetry-multiple.json",
                 InternalSerializationContext.Default.BucketConfig);
 
-            var node1 = config.GetAppTelemetryPath(0);
-            var node2 = config.GetAppTelemetryPath(1);
-            Assert.NotEqual(node1, node2);
+        [Fact]
+        public void GetAppTelemetryUris_No_Paths_Returns_Empty()
+        {
+            var config = ReadAppTelemetryConfig();
+            foreach (var nodeExt in config.NodesExt)
+            {
+                nodeExt.AppTelemetryPath = null;
+            }
 
-            var node3 = config.GetAppTelemetryPath(2);
-            Assert.NotEqual(node1, node3);
-            Assert.NotEqual(node2, node3);
+            Assert.Empty(config.GetAppTelemetryUris(false));
+        }
 
-            var node4 = config.GetAppTelemetryPath(3);
-            Assert.Equal(node1, node4);
+        [Fact]
+        public void GetAppTelemetryUris_Only_Nodes_With_Path()
+        {
+            var config = ResourceHelper.ReadResource(@"Documents\Configs\config-apptelemetry-path.json",
+                InternalSerializationContext.Default.BucketConfig);
 
+            var uris = config.GetAppTelemetryUris(false);
 
-            var node5 = config.GetAppTelemetryPath(4, true);
-            var node6 = config.GetAppTelemetryPath(5, true);
-            Assert.NotEqual(node5, node6);
+            Assert.Equal(new[] { new Uri("ws://172.17.0.2:8091/_appTelemetry") }, uris);
+        }
 
-            var node7 = config.GetAppTelemetryPath(6, true);
-            Assert.NotEqual(node5, node7);
-            Assert.NotEqual(node6, node7);
+        [Fact]
+        public void GetAppTelemetryUris_All_Nodes_Use_Mgmt_Port()
+        {
+            var config = ReadAppTelemetryConfig();
+
+            var uris = config.GetAppTelemetryUris(false);
+
+            Assert.Equal(new[]
+            {
+                new Uri("ws://172.17.0.2:8091/_appTelemetry"),
+                new Uri("ws://172.17.0.3:8091/_appTelemetry"),
+                new Uri("ws://172.17.0.4:8091/_appTelemetry")
+            }, uris);
+        }
+
+        [Fact]
+        public void GetAppTelemetryUris_Tls_Uses_Wss_And_MgmtSsl_Port()
+        {
+            var config = ReadAppTelemetryConfig();
+
+            var uris = config.GetAppTelemetryUris(true);
+
+            Assert.Equal(new[]
+            {
+                new Uri("wss://172.17.0.2:18091/_appTelemetry"),
+                new Uri("wss://172.17.0.3:18091/_appTelemetry"),
+                new Uri("wss://172.17.0.4:18091/_appTelemetry")
+            }, uris);
+        }
+
+        [Fact]
+        public void GetAppTelemetryUris_Uses_Alternate_Address_On_The_External_Network()
+        {
+            var config = ReadAppTelemetryConfig();
+            config.ApplyNetwork(NetworkResolution.External);
+
+            Assert.Equal(new[]
+            {
+                new Uri("ws://192.168.132.234:32790/_appTelemetry"),
+                new Uri("ws://192.168.132.235:32814/_appTelemetry"),
+                new Uri("ws://192.168.132.236:32838/_appTelemetry")
+            }, config.GetAppTelemetryUris(false));
+
+            Assert.Equal(new[]
+            {
+                new Uri("wss://192.168.132.234:32773/_appTelemetry"),
+                new Uri("wss://192.168.132.235:32797/_appTelemetry"),
+                new Uri("wss://192.168.132.236:32821/_appTelemetry")
+            }, config.GetAppTelemetryUris(true));
+        }
+
+        [Fact]
+        public void GetAppTelemetryUris_Alternate_Address_Uses_Only_Its_Own_Ports()
+        {
+            var config = ReadAppTelemetryConfig();
+            config.NodesExt[0].AlternateAddresses[NetworkResolution.External].Ports = null;
+            config.NodesExt[1].AlternateAddresses[NetworkResolution.External].Ports.Mgmt = 0;
+            config.ApplyNetwork(NetworkResolution.External);
+
+            var uris = config.GetAppTelemetryUris(false);
+
+            Assert.Equal(new[]
+            {
+                new Uri("ws://192.168.132.234:8091/_appTelemetry"),
+                new Uri("ws://192.168.132.236:32838/_appTelemetry")
+            }, uris);
+        }
+
+        [Fact]
+        public void GetAppTelemetryUris_External_NodeWithNoAlternateAddress_IsSkipped()
+        {
+            var config = ReadAppTelemetryConfig();
+            config.NodesExt[1].AlternateAddresses = null;
+            config.ApplyNetwork(NetworkResolution.External);
+
+            var uris = config.GetAppTelemetryUris(false);
+
+            Assert.Equal(new[]
+            {
+                new Uri("ws://192.168.132.234:32790/_appTelemetry"),
+                new Uri("ws://192.168.132.236:32838/_appTelemetry")
+            }, uris);
+        }
+
+        [Fact]
+        public void GetAppTelemetryUris_Brackets_IPv6_Hosts()
+        {
+            var config = ResourceHelper.ReadResource(@"Documents\Configs\config-apptelemetry-path.json",
+                InternalSerializationContext.Default.BucketConfig);
+            config.NodesExt[0].Hostname = "fd63:6f75:6368:2068:1471:75ff:fe25:a8be";
+
+            var uri = Assert.Single(config.GetAppTelemetryUris(false));
+
+            Assert.Equal("ws://[fd63:6f75:6368:2068:1471:75ff:fe25:a8be]:8091/_appTelemetry", uri.ToString());
         }
 
         [Fact]
@@ -571,25 +786,125 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         {
             var config = ResourceHelper.ReadResource(@"Documents\Configs\configWithReplicasAndServerGroups.json", InternalSerializationContext.Default.BucketConfig);
 
-            var hostnamesAndIndex = config.HostnamesAndIndex;
-            var hostnamesAndGroup = config.HostnameAndServerGroup;
             var groupAndIndexes = config.ServerGroupNodeIndexes;
-
-            Assert.Equal(4, hostnamesAndIndex.Count);
-            Assert.Equal(0, hostnamesAndIndex["192.168.56.102:11210"]);
-            Assert.Equal(1, hostnamesAndIndex["192.168.56.101:11210"]);
-            Assert.Equal(2, hostnamesAndIndex["192.168.56.103:11210"]);
-            Assert.Equal(3, hostnamesAndIndex["192.168.56.104:11210"]);
-
-            Assert.Equal(4, hostnamesAndGroup.Count);
-            Assert.Equal("group_1", hostnamesAndGroup["192.168.56.102:11210"]);
-            Assert.Equal("group_1", hostnamesAndGroup["192.168.56.101:11210"]);
-            Assert.Equal("group_2", hostnamesAndGroup["192.168.56.103:11210"]);
-            Assert.Equal("group_2", hostnamesAndGroup["192.168.56.104:11210"]);
 
             Assert.Equal(2, groupAndIndexes.Count);
             Assert.Equal([0, 1], groupAndIndexes["group_1"]);
             Assert.Equal([2, 3], groupAndIndexes["group_2"]);
+        }
+
+        [Fact]
+        public void ServerGroupNodeIndexes_ExternalNetwork_MapsGroupsToAlternateAddresses()
+        {
+            var config = ReadServerGroupConfig(bucketNodes: 3,
+            [
+                NodeExt(0, "group-1", external: true),
+                NodeExt(1, "group-2", external: true),
+                NodeExt(2, "group-1", external: true)
+            ]);
+            config.ApplyNetwork(NetworkResolution.External);
+            Assert.Equal(["203.0.113.10:32210", "203.0.113.11:32210", "203.0.113.12:32210"],
+                config.VBucketServerMap.ServerList);
+
+            var groups = config.ServerGroupNodeIndexes;
+
+            Assert.Equal(2, groups.Count);
+            Assert.Equal([0, 2], groups["group-1"]);
+            Assert.Equal([1], groups["group-2"]);
+        }
+
+        [Fact]
+        public void ServerGroupNodeIndexes_DataNodeOutsideBucket_IsNotMapped()
+        {
+            // node-3 joined the cluster but not yet the bucket, as at the start of a rebalance.
+            var config = ReadServerGroupConfig(bucketNodes: 3,
+            [
+                NodeExt(0, "group-1"),
+                NodeExt(1, "group-2"),
+                NodeExt(2, "group-1"),
+                NodeExt(3, "group-2")
+            ]);
+
+            var groups = config.ServerGroupNodeIndexes;
+
+            Assert.Equal(2, groups.Count);
+            Assert.Equal([0, 2], groups["group-1"]);
+            Assert.Equal([1], groups["group-2"]);
+        }
+
+        [Fact]
+        public void ServerGroupNodeIndexes_TlsOnlyCluster_MapsEveryNode()
+        {
+            // A server that offers only TLS sends port 0 in the server list.
+            var config = ReadServerGroupConfig(bucketNodes: 2,
+                [NodeExt(0, "group-1", tlsOnly: true), NodeExt(1, "group-2", tlsOnly: true)], kvPort: 0);
+
+            var groups = config.ServerGroupNodeIndexes;
+
+            Assert.Equal(2, groups.Count);
+            Assert.Equal([0], groups["group-1"]);
+            Assert.Equal([1], groups["group-2"]);
+        }
+
+        [Fact]
+        public void ServerGroupNodeIndexes_NodeWithoutServerGroup_IsSkipped()
+        {
+            var config = ReadServerGroupConfig(bucketNodes: 3,
+                [NodeExt(0, "group-1"), NodeExt(1, serverGroup: null), NodeExt(2, "group-1")]);
+
+            var groups = config.ServerGroupNodeIndexes;
+
+            var group = Assert.Single(groups);
+            Assert.Equal("group-1", group.Key);
+            Assert.Equal([0, 2], group.Value);
+        }
+
+        [Fact]
+        public void ServerGroupNodeIndexes_IsBuiltOncePerConfig()
+        {
+            var config = ReadServerGroupConfig(bucketNodes: 2, [NodeExt(0, "group-1"), NodeExt(1, "group-2")]);
+
+            Assert.Same(config.ServerGroupNodeIndexes, config.ServerGroupNodeIndexes);
+        }
+
+        /// <summary>
+        /// A bucket config as a 7.x server sends it. The first <paramref name="bucketNodes"/> entries of
+        /// <paramref name="nodesExt"/> serve the bucket, the others are cluster nodes outside it.
+        /// </summary>
+        private static BucketConfig ReadServerGroupConfig(int bucketNodes, string[] nodesExt, int kvPort = 11210)
+        {
+            var nodes = Enumerable.Range(0, bucketNodes).Select(i =>
+                $$$"""{"couchApiBase":"http://node-{{{i}}}.example.com:8092/default","hostname":"node-{{{i}}}.example.com:8091","ports":{"direct":{{{kvPort}}}}}""");
+            var serverList = Enumerable.Range(0, bucketNodes).Select(i => $"\"node-{i}.example.com:{kvPort}\"");
+            var vBucketMap = Enumerable.Range(0, 8).Select(vb => $"[{vb % bucketNodes},{(vb + 1) % bucketNodes}]");
+
+            var json = $$"""
+                {
+                  "rev": 1042, "revEpoch": 1, "name": "default", "nodeLocator": "vbucket",
+                  "uuid": "a5b9b3a3e4f1d1c0b6a2f0e2c4d8e7f1", "bucketCapabilitiesVer": "",
+                  "bucketCapabilities": ["collections", "durableWrite", "subdoc.ReplicaRead", "couchapi", "cbhello", "xattr"],
+                  "nodes": [{{string.Join(",", nodes)}}],
+                  "nodesExt": [{{string.Join(",", nodesExt)}}],
+                  "vBucketServerMap": {
+                    "hashAlgorithm": "CRC", "numReplicas": 1,
+                    "serverList": [{{string.Join(",", serverList)}}],
+                    "vBucketMap": [{{string.Join(",", vBucketMap)}}]
+                  }
+                }
+                """;
+            return System.Text.Json.JsonSerializer.Deserialize(json, InternalSerializationContext.Default.BucketConfig);
+        }
+
+        private static string NodeExt(int index, string serverGroup, bool external = false, bool tlsOnly = false)
+        {
+            var services = tlsOnly
+                ? """{"mgmtSSL":18091,"kvSSL":11207,"capiSSL":18092}"""
+                : """{"mgmt":8091,"mgmtSSL":18091,"kv":11210,"kvSSL":11207,"capi":8092,"capiSSL":18092,"projector":9999}""";
+            var group = serverGroup is null ? "" : $$""","serverGroup":"{{serverGroup}}" """;
+            var alternate = external
+                ? $$$""","alternateAddresses":{"external":{"ports":{"mgmt":32091,"kv":32210,"kvSSL":32207},"hostname":"203.0.113.{{{10 + index}}}"}}"""
+                : "";
+            return $$"""{"services":{{services}},"hostname":"node-{{index}}.example.com","nodeUUID":"node-uuid-{{index}}"{{group}}{{alternate}}}""";
         }
 
         [Fact]
@@ -604,6 +919,32 @@ namespace Couchbase.UnitTests.Core.Configuration.Server
         {
             var config = ResourceHelper.ReadResource(@"Documents\Configs\config-apptelemetry-multiple.json", InternalSerializationContext.Default.BucketConfig);
             Assert.Null(config.Product);
+        }
+
+        [Theory]
+        [InlineData(ClusterCapabilities.SCORE_FUSION, true)]
+        [InlineData(ClusterCapabilities.VECTOR_SEARCH, true)]
+        [InlineData(ClusterCapabilities.SEARCH_UDF_QUERY, true)]
+        [InlineData("search.somethingElse", false)]
+        public void Test_HasClusterCap(string capability, bool expected)
+        {
+            var config = new BucketConfig
+            {
+                ClusterCapabilities = new Dictionary<string, IEnumerable<string>>
+                {
+                    ["search"] = new[] { "vectorSearch", "scopedSearchIndex", "scoreFusion", "udfQuery" }
+                }
+            };
+
+            Assert.Equal(expected, config.HasClusterCap(capability));
+        }
+
+        [Fact]
+        public void Test_HasClusterCap_When_No_Capabilities_In_Config()
+        {
+            var config = new BucketConfig();
+
+            Assert.False(config.HasClusterCap(ClusterCapabilities.SCORE_FUSION));
         }
     }
 }

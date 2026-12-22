@@ -20,13 +20,16 @@ namespace Couchbase.Core.IO.Connections
         private readonly MultiplexingConnection _multiplexingConnection;
 
         public SslConnection(SslStream stream, int maximumInFlightOperations, EndPoint localEndPoint, EndPoint remoteEndPoint,
-            ILogger<SslConnection> logger, ILogger<MultiplexingConnection> multiplexingLogger)
+            ILogger<SslConnection> logger, ILogger<MultiplexingConnection> multiplexingLogger,
+            string? logicalRemoteHostname = null, ulong? connectionId = null, SdkInstanceId? instanceId = null,
+            TimeProvider? timeProvider = null)
         {
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
             _sslStream = stream ?? throw new ArgumentNullException(nameof(stream));
             _multiplexingConnection = new MultiplexingConnection(_sslStream, maximumInFlightOperations,
-                localEndPoint, remoteEndPoint, multiplexingLogger);
+                localEndPoint, remoteEndPoint, multiplexingLogger, logicalRemoteHostname, connectionId, instanceId,
+                timeProvider);
         }
 
         public string ContextId => _multiplexingConnection.ContextId;
@@ -64,6 +67,9 @@ namespace Couchbase.Core.IO.Connections
         public bool IsDead => _multiplexingConnection.IsDead;
 
         /// <inheritdoc />
+        public CancellationToken ClosedToken => _multiplexingConnection.ClosedToken;
+
+        /// <inheritdoc />
         public TimeSpan IdleTime => _multiplexingConnection.IdleTime;
 
         /// <inheritdoc />
@@ -73,14 +79,21 @@ namespace Couchbase.Core.IO.Connections
             set => _multiplexingConnection.ServerFeatures = value;
         }
 
+        /// <inheritdoc />
+        public string? SupportedSaslMechanisms
+        {
+            get => _multiplexingConnection.SupportedSaslMechanisms;
+            set => _multiplexingConnection.SupportedSaslMechanisms = value;
+        }
+
         public string RemoteHost => _multiplexingConnection.RemoteHost;
 
         public string LocalHost => _multiplexingConnection.LocalHost;
 
-        public Action<SlicedMemoryOwner<byte>>? OnClusterMapChangeNotification
+        public Action<ReadOnlyMemory<byte>>? OnServerRequest
         {
-            get => _multiplexingConnection.OnClusterMapChangeNotification;
-            set => _multiplexingConnection.OnClusterMapChangeNotification = value;
+            get => _multiplexingConnection.OnServerRequest;
+            set => _multiplexingConnection.OnServerRequest = value;
         }
 
         /// <inheritdoc />
@@ -96,6 +109,15 @@ namespace Couchbase.Core.IO.Connections
 
         /// <inheritdoc />
         public ValueTask CloseAsync(TimeSpan timeout) => _multiplexingConnection.CloseAsync(timeout);
+
+        /// <inheritdoc />
+        public void OnReady(KvReadyConnection ready) => _multiplexingConnection.OnReady(ready);
+
+        /// <inheritdoc />
+        public void SetEnding(KvConnectionEnding ending) => _multiplexingConnection.SetEnding(ending);
+
+        /// <inheritdoc />
+        public KvConnectionEnding? Ending => _multiplexingConnection.Ending;
 
         /// <inheritdoc />
         public void AddTags(IRequestSpan span) => _multiplexingConnection.AddTags(span);

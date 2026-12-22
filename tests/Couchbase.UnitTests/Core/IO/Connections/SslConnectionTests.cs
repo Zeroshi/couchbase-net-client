@@ -5,7 +5,6 @@ using System.Threading.Tasks;
 using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Operations;
-using Couchbase.Core.IO.Transcoders;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Newtonsoft.Json;
@@ -25,7 +24,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections
             var bytes = Encoding.UTF8.GetBytes(json);
 
             await Assert.ThrowsAsync<ValueToolargeException>(() =>
-                conn.SendAsync(bytes, Mock.Of<IOperation>()).AsTask()).ConfigureAwait(false);
+                conn.SendAsync(bytes, Mock.Of<IOperation>()).AsTask());
         }
     }
 }

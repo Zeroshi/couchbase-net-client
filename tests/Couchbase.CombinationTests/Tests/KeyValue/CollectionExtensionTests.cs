@@ -52,7 +52,7 @@ public class CollectionExtensionTests
             Assert.True(lookupInResult.DocumentExists);
             Assert.True(lookupInResult.Exists(0));
             var content = lookupInResult.ContentAs<bool>(0);
-            Assert.NotNull(content);
+            Assert.True(content);
         }
         finally
         {
@@ -70,7 +70,7 @@ public class CollectionExtensionTests
         {
             await col.UpsertAsync(doc1, new { DocThatExists = true });
             var getResult = await col.TryGetAsync(doc1);
-            Assert.True(getResult.Exists);
+            Assert.True(getResult.DocumentExists);
             var content = getResult.ContentAs<dynamic>();
             Assert.NotNull(content);
         }
@@ -127,9 +127,9 @@ public class CollectionExtensionTests
 
         try
         {
-            await col.UpsertAsync(doc1, new { DocThatExists = true }).ConfigureAwait(false);
-            var getResult = await col.GetAndLockAsync(doc1, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-            var unlockResult = await col.TryUnlockAsync(doc1, getResult.Cas).ConfigureAwait(false);
+            await col.UpsertAsync(doc1, new { DocThatExists = true });
+            var getResult = await col.GetAndLockAsync(doc1, TimeSpan.FromSeconds(10));
+            var unlockResult = await col.TryUnlockAsync(doc1, getResult.Cas);
             Assert.True(unlockResult.DocumentExists);
         }
         finally
@@ -156,8 +156,8 @@ public class CollectionExtensionTests
 
         try
         {
-            await col.UpsertAsync(doc1, new {DocThatExists = true}).ConfigureAwait(false);
-            var getResult = await col.TryGetAndLockAsync(doc1, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            await col.UpsertAsync(doc1, new {DocThatExists = true});
+            var getResult = await col.TryGetAndLockAsync(doc1, TimeSpan.FromSeconds(10));
             Assert.True(getResult.DocumentExists);
             await col.UnlockAsync(doc1, getResult.Cas);
         }

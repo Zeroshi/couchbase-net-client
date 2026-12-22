@@ -1,15 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.CircuitBreakers;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.DI;
 using Couchbase.Core.Diagnostics.Metrics;
-using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.KeyValue;
@@ -22,15 +19,15 @@ using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
 using Couchbase.KeyValue;
-using Couchbase.Management.Buckets;
 using Couchbase.Management.Collections;
-using Couchbase.Management.Query;
 using Couchbase.Management.Views;
 using Couchbase.Views;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.ObjectPool;
 using Moq;
 using Xunit;
+
+#pragma warning disable CS0618 // Type or member is obsolete
 
 namespace Couchbase.UnitTests.KeyValue
 {
@@ -41,10 +38,12 @@ namespace Couchbase.UnitTests.KeyValue
         {
             var collection = CreateTestCollection();
 
+#pragma warning disable xUnit2021
             Assert.ThrowsAsync<Couchbase.Core.Exceptions.TimeoutException>(async () => await collection.GetAsync("key", options =>
             {
                 options.Timeout(TimeSpan.FromMilliseconds(1d));
             }));
+#pragma warning restore xUnit2021
         }
 
         [Fact]
@@ -187,11 +186,11 @@ namespace Couchbase.UnitTests.KeyValue
         }
 
         [Fact]
-        public void GetAsync_Allows_No_GetOptions()
+        public async Task GetAsync_Allows_No_GetOptions()
         {
             var collection = CreateTestCollection();
 
-            collection.GetAsync("key").GetAwaiter().GetResult();
+            await collection.GetAsync("key");
         }
 
         internal class FakeBucket : BucketBase
@@ -200,9 +199,8 @@ namespace Couchbase.UnitTests.KeyValue
             private readonly Queue<ResponseStatus> _statuses = new Queue<ResponseStatus>();
 
             public FakeBucket(params ResponseStatus[] statuses)
-                : base(BucketName, new ClusterContext(), new Mock<IScopeFactory>().Object,
-                    CreateRetryOrchestrator(), new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                    new Mock<IBootstrapperFactory>().Object,
+                : base(BucketName, new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<IScopeFactory>().Object,
+                    CreateRetryOrchestrator(), new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
                     NoopRequestTracer.Instance,
                     new Mock<IOperationConfigurator>().Object,
                     new BestEffortRetryStrategy(), null)
@@ -211,7 +209,9 @@ namespace Couchbase.UnitTests.KeyValue
                 foreach (var responseStatus in statuses) _statuses.Enqueue(responseStatus);
             }
 
+#pragma warning disable CS0672 // Member overrides obsolete member
             public override IViewIndexManager ViewIndexes => throw new NotImplementedException();
+#pragma warning restore CS0672 // Member overrides obsolete member
 
             public override ICouchbaseCollectionManager Collections => throw new NotImplementedException();
 
@@ -226,20 +226,21 @@ namespace Couchbase.UnitTests.KeyValue
 
                 var mockConnectionPoolFactory = new Mock<IConnectionPoolFactory>();
                 mockConnectionPoolFactory
-                    .Setup(m => m.Create(It.IsAny<ClusterNode>()))
+                    .Setup(m => m.Create(It.IsAny<IConnectionInitializer>(), It.IsAny<string>()))
                     .Returns(mockConnectionPool.Object);
 
                 var clusterNode = new ClusterNode(new ClusterContext(), mockConnectionPoolFactory.Object,
                     new Mock<ILogger<ClusterNode>>().Object, new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
                     new Mock<ICircuitBreaker>().Object,
                     new Mock<ISaslMechanismFactory>().Object,
-                    new TypedRedactor(RedactionLevel.None),
+                    new Redactor(RedactionLevel.None),
                     new HostEndpointWithPort("127.0.0.1", 11210),
                     new NodeAdapter(),
                     NoopRequestTracer.Instance,
-                    new Mock<IOperationConfigurator>().Object);
+                    new Mock<IOperationConfigurator>().Object,
+                    new Mock<ILogger<KvConnectionInitializer>>().Object);
 
-                await clusterNode.SendAsync(op, token).ConfigureAwait(false);
+                await clusterNode.SendAsync(op, token);
 
                 ResponseStatus status;
                 if (_statuses.Count > 0)
@@ -257,7 +258,9 @@ namespace Couchbase.UnitTests.KeyValue
 
             public override IScope Scope(string scopeName) => throw new NotImplementedException();
 
+#pragma warning disable CS0672 // Member overrides obsolete member
             public override Task<IViewResult<TKey, TValue>> ViewQueryAsync<TKey, TValue>(string designDocument, string viewName, ViewOptions options = null)
+#pragma warning restore CS0672 // Member overrides obsolete member
             {
                 throw new NotImplementedException();
             }
@@ -335,9 +338,9 @@ namespace Couchbase.UnitTests.KeyValue
                 operationConfigurator,
                 new Mock<ILogger<CouchbaseCollection>>().Object,
                 new Mock<ILogger<GetResult>>().Object,
-                new Mock<IRedactor>().Object,
+                new Redactor(RedactionLevel.None),
                 CouchbaseCollection.DefaultCollectionName,
-                Mock.Of<IScope>(),
+                Mock.Of<IScope>(scope => scope.IsDefaultScope == true && scope.Name == Scope.DefaultScopeName),
                 new NoopRequestTracer(),
                 NullFallbackTypeSerializerProvider.Instance,
                 serviceProviderMock.Object);

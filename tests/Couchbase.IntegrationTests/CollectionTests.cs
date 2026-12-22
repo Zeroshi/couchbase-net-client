@@ -6,6 +6,7 @@ using Couchbase.IntegrationTests.Fixtures;
 using Couchbase.IntegrationTests.Utils;
 using Couchbase.KeyValue;
 using Couchbase.Management.Collections;
+using Couchbase.Test.Common.Fixtures;
 using Xunit;
 
 namespace Couchbase.IntegrationTests
@@ -22,7 +23,7 @@ namespace Couchbase.IntegrationTests
         [CouchbaseVersionDependentFact(MinVersion = "7.0.0")]
         public async Task Test_Collection_Exists()
         {
-            var bucket = await _fixture.Cluster.BucketAsync("default").ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("default");
             var collectionManager = (CollectionManager)bucket.Collections;
 
             const string scopeName = "my_scope", collectionName = "my_collection";
@@ -38,16 +39,16 @@ namespace Couchbase.IntegrationTests
 
                 await Task.Delay(1000);
 
-                var scope = await bucket.ScopeAsync(scopeName).ConfigureAwait(false);
-                var collection = await scope.CollectionAsync(collectionName).ConfigureAwait(false);
-                var result = await collection.UpsertAsync("key3", new { }).ConfigureAwait(false);
+                var scope = await bucket.ScopeAsync(scopeName);
+                var collection = await scope.CollectionAsync(collectionName);
+                var result = await collection.UpsertAsync("key3", new { });
 
-                var result2 = await collection.UpsertAsync("key3", new { boo="bee"}, new UpsertOptions().Expiry(TimeSpan.FromMilliseconds(100000))).ConfigureAwait(false);
+                var result2 = await collection.UpsertAsync("key3", new { boo="bee"}, new UpsertOptions().Expiry(TimeSpan.FromMilliseconds(100000)));
             }
             finally
             {
                 // drop collection
-                await collectionManager.DropCollectionAsync(collectionSpec);
+                await collectionManager.DropCollectionAsync(scopeName, collectionName);
                 await collectionManager.DropScopeAsync(scopeName);
             }
         }
@@ -57,19 +58,19 @@ namespace Couchbase.IntegrationTests
         {
             const string key = nameof(InsertByteArray_DefaultConverter_UnsupportedException);
 
-            var bucket = await _fixture.Cluster.BucketAsync("default").ConfigureAwait(false);
-            var collection = await bucket.DefaultCollectionAsync().ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("default");
+            var collection = await bucket.DefaultCollectionAsync();
 
             try
             {
                 await Assert.ThrowsAsync<UnsupportedException>(
-                    () => collection.InsertAsync(key, new byte[] { 1, 2, 3 })).ConfigureAwait(false);
+                    () => collection.InsertAsync(key, new byte[] { 1, 2, 3 }));
             }
             finally
             {
                 try
                 {
-                    await collection.RemoveAsync(key).ConfigureAwait(false);
+                    await collection.RemoveAsync(key);
                 }
                 catch (DocumentNotFoundException)
                 {
@@ -84,27 +85,27 @@ namespace Couchbase.IntegrationTests
             const string collectionName = "coll";
             const string key = nameof(CollectionIdChanged_RetriesAutomatically);
 
-            var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
+            var bucket = await _fixture.GetDefaultBucket();
             var collectionManager = bucket.Collections;
 
             try
             {
                 await collectionManager.CreateScopeAsync(scopeName);
-                await collectionManager.CreateCollectionAsync(new CollectionSpec(scopeName, collectionName));
+                await collectionManager.CreateCollectionAsync(scopeName, collectionName, new CreateCollectionSettings());
                 await Task.Delay(1000);
 
                 var scope = await bucket.ScopeAsync(scopeName);
                 ICouchbaseCollection collection = await scope.CollectionAsync(collectionName);
 
-                await collection.UpsertAsync(key, new {name = "mike"}).ConfigureAwait(false);
+                await collection.UpsertAsync(key, new {name = "mike"});
 
-                await collectionManager.DropCollectionAsync(new CollectionSpec(scopeName, collectionName));
+                await collectionManager.DropCollectionAsync(scopeName, collectionName);
                 await Task.Delay(500);
 
-                await collectionManager.CreateCollectionAsync(new CollectionSpec(scopeName, collectionName));
+                await collectionManager.CreateCollectionAsync(scopeName, collectionName, new CreateCollectionSettings());
                 await Task.Delay(500);
 
-                await collection.UpsertAsync(key, new {name = "mike"}).ConfigureAwait(false);
+                await collection.UpsertAsync(key, new {name = "mike"});
             }
             finally
             {

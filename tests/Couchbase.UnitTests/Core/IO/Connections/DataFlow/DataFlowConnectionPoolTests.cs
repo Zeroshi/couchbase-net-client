@@ -2,10 +2,11 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Exceptions.KeyValue;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Connections.DataFlow;
 using Couchbase.Core.IO.Operations;
@@ -14,6 +15,8 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
 using Xunit.Abstractions;
+using BucketNotFoundException = Couchbase.Management.Buckets.BucketNotFoundException;
+using static Couchbase.UnitTests.Core.ClusterContextTestHelpers;
 
 namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 {
@@ -29,6 +32,35 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             _testOutput = testOutput;
         }
 
+        #region Diagnostics tracking
+
+        // NCBC-4236: see ChannelConnectionPoolTests. DataFlowConnectionPool has its own Dispose override,
+        // with a different early-return guard, so it needs its own coverage of the untrack.
+        [Fact]
+        public void Dispose_UntracksThePoolForDiagnostics()
+        {
+            var pool = CreatePool();
+
+            Assert.True(pool.IsTrackedForDiagnostics);
+
+            pool.Dispose();
+
+            Assert.False(pool.IsTrackedForDiagnostics);
+        }
+
+        [Fact]
+        public void Dispose_Twice_LeavesThePoolUntracked()
+        {
+            var pool = CreatePool();
+
+            pool.Dispose();
+            pool.Dispose();
+
+            Assert.False(pool.IsTrackedForDiagnostics);
+        }
+
+        #endregion
+
         #region InitializeAsync
 
         [Theory]
@@ -40,7 +72,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => new Mock<IConnection>().Object);
 
             var pool = CreatePool(connectionFactory: connectionFactory.Object);
@@ -54,8 +86,182 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             // Assert
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(size));
+        }
+
+        [Fact]
+        public async Task InitializeAsync_SomeConnectionsFail_KeepsPartialPool()
+        {
+            // Arrange
+
+            // A host is not always equally reachable on every connection attempt, so one connection can
+            // succeed while a sibling times out. The node is still usable and must not be discarded.
+            var attempt = 0;
+            var connectionFactory = new Mock<IConnectionFactory>();
+            connectionFactory
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .Returns(() => Interlocked.Increment(ref attempt) == 1
+                    ? Task.FromResult(new Mock<IConnection>().Object)
+                    : Task.FromException<IConnection>(new SocketException((int) SocketError.TimedOut)));
+
+            var pool = CreatePool(connectionFactory: connectionFactory.Object);
+            pool.MinimumSize = 2;
+            pool.MaximumSize = 2;
+
+            // Act
+
+            await pool.InitializeAsync();
+
+            // Assert
+
+            Assert.Equal(1, pool.Size);
+        }
+
+        [Fact]
+        public async Task InitializeAsync_AllConnectionsFail_Throws()
+        {
+            // Arrange
+
+            var connectionFactory = new Mock<IConnectionFactory>();
+            connectionFactory
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .Returns(() => Task.FromException<IConnection>(new SocketException((int) SocketError.TimedOut)));
+
+            var pool = CreatePool(connectionFactory: connectionFactory.Object);
+            pool.MinimumSize = 2;
+            pool.MaximumSize = 2;
+
+            // Act / Assert
+
+            // An empty pool is not a usable node, so this must still fail rather than be tolerated.
+            await Assert.ThrowsAsync<SocketException>(() => pool.InitializeAsync());
+            Assert.Equal(0, pool.Size);
+        }
+
+        // The scale controller is the only refill of this pool, so a node kept while it refuses the bucket needs it.
+        [Fact]
+        public async Task InitializeAsync_EveryConnectionRefusesTheBucket_ThrowsAndStartsTheScaleController()
+        {
+            var connectionInitializer = new Mock<IConnectionInitializer>();
+            connectionInitializer.SetupGet(m => m.EndPoint).Returns(_hostEndpoint);
+            connectionInitializer
+                .Setup(m => m.SelectBucketAsync(It.IsAny<IConnection>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns((IConnection _, string bucketName, CancellationToken _) =>
+                    Task.FromException(new BucketNotFoundException(bucketName)));
+            var scaleController = new Mock<IConnectionPoolScaleController>();
+
+            var pool = new DataFlowConnectionPool(connectionInitializer.Object, CreateConnectionFactory(),
+                scaleController.Object, new Redactor(RedactionLevel.None), new Logger(_testOutput),
+                new ClusterOptions().KvSendQueueCapacity, "travel-sample")
+            {
+                MinimumSize = 2,
+                MaximumSize = 2
+            };
+
+            await Assert.ThrowsAsync<BucketNotFoundException>(() => pool.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+
+            Assert.Equal(0, pool.Size);
+            scaleController.Verify(m => m.Start(pool), Times.Once);
+
+            // An initialized pool returns at once and starts nothing more.
+            await pool.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            scaleController.Verify(m => m.Start(pool), Times.Once);
+            pool.Dispose();
+        }
+
+        // A cluster node keeps its pool after any failed first connect, and only the scale controller retries a DataFlow
+        // pool. A caller that drops the pool disposes it, which stops the controller.
+        [Fact]
+        public async Task InitializeAsync_EveryConnectionFailsForAnotherReason_StartsTheScaleController()
+        {
+            var connectionFactory = new Mock<IConnectionFactory>();
+            connectionFactory
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .Returns(() => Task.FromException<IConnection>(new SocketException((int) SocketError.TimedOut)));
+            var scaleController = new Mock<IConnectionPoolScaleController>();
+            var pool = CreatePool(connectionFactory: connectionFactory.Object, scaleController: scaleController.Object);
+
+            await Assert.ThrowsAsync<SocketException>(() => pool.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+
+            scaleController.Verify(m => m.Start(It.IsAny<IConnectionPool>()), Times.Once);
+            pool.Dispose();
+            scaleController.Verify(m => m.Dispose(), Times.Once);
+        }
+
+        private IConnectionFactory CreateConnectionFactory()
+        {
+            var connectionFactory = new Mock<IConnectionFactory>();
+            connectionFactory
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => new Mock<IConnection>().Object);
+            return connectionFactory.Object;
+        }
+
+        [Fact]
+        public async Task InitializeAsync_DeadConnection_IsDisposed()
+        {
+            // Arrange
+
+            // A dead connection has already connected, so it owns a socket which nothing else will
+            // close once the pool drops the reference.
+            var connection = new Mock<IConnection>();
+            connection.SetupGet(m => m.IsDead).Returns(true);
+
+            var connectionFactory = new Mock<IConnectionFactory>();
+            connectionFactory
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => connection.Object);
+
+            var pool = CreatePool(connectionFactory: connectionFactory.Object);
+            pool.MinimumSize = 1;
+            pool.MaximumSize = 1;
+
+            // Act
+
+            // This pool tolerates an empty result and recovers on send, so initialization succeeds.
+            await pool.InitializeAsync();
+
+            // Assert
+
+            Assert.Equal(0, pool.Size);
+            connection.Verify(m => m.Dispose(), Times.Once);
+        }
+
+        [Fact]
+        public async Task InitializeAsync_Cancelled_ThrowsEvenWithAWorkingConnection()
+        {
+            // Arrange
+
+            // A partial pool is only tolerable when the caller still wants the node. If the caller
+            // cancelled, the failure must surface rather than be swallowed.
+            var attempt = 0;
+            using var cts = new CancellationTokenSource();
+
+            var connectionFactory = new Mock<IConnectionFactory>();
+            connectionFactory
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    if (Interlocked.Increment(ref attempt) == 1)
+                    {
+                        return Task.FromResult(new Mock<IConnection>().Object);
+                    }
+
+                    cts.Cancel();
+                    return Task.FromException<IConnection>(new SocketException((int) SocketError.TimedOut));
+                });
+
+            var pool = CreatePool(connectionFactory: connectionFactory.Object);
+            pool.MinimumSize = 2;
+            pool.MaximumSize = 2;
+
+            // Act / Assert
+
+            // Without the cancellation check this would be swallowed as a partial pool, since one
+            // connection did come up.
+            await Assert.ThrowsAsync<SocketException>(() => pool.InitializeAsync(cts.Token));
+            Assert.Equal(1, pool.Size);
         }
 
         #endregion
@@ -96,7 +302,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             var connectionFactory = new Mock<IConnectionFactory>();
             connection.Setup(m => m.IsDead).Returns(false);
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => connection.Object);
 
             var pool = CreatePool(connectionFactory: connectionFactory.Object);
@@ -125,7 +331,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             var connection = new Mock<IConnection>();
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => connection.Object);
 
             var pool = CreatePool(connectionFactory: connectionFactory.Object);
@@ -154,14 +360,14 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             await pool.SendAsync(operation);
 
             // wait for operation to fail but not forever
-            await Task.WhenAny(operation.Completed.AsTask(), Task.Delay(3000));
+            await Task.WhenAny(operation.Completed.AsTask(), Task.Delay(30000));
 
             // Assert
             Assert.True(operation.Completed.IsCompleted);
             await Assert.ThrowsAsync<SendQueueFullException>(() => operation.Completed.AsTask());
         }
 
-        [Fact(Skip="Inconsistent behavior in Jenkins.")]
+        [Fact]
         public async Task SendAsync_SingleConnection_NotSentSimultaneously()
         {
             // Arrange
@@ -176,7 +382,6 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             long inProgressCount = 0;
             long maxInProgressCount = 0;
             long totalSentCount = 0;
-            long encounteredMultipleInProgressCount = 0;
             var tcs = new TaskCompletionSource<bool>();
             var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             cts.Token.Register(() => tcs.TrySetResult(false)); // set result to false on timeout
@@ -184,11 +389,14 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             void SendStarted(IConnection _)
             {
                 var currentInProgress = Interlocked.Increment(ref inProgressCount);
-                maxInProgressCount = Math.Max(maxInProgressCount, currentInProgress);
-                if (currentInProgress > 1)
+
+                // NCBC-4111: Thread-safe update of maxInProgressCount using Interlocked.CompareExchange.
+                long initialMax, computedMax;
+                do
                 {
-                    Interlocked.Increment(ref encounteredMultipleInProgressCount);
-                }
+                    initialMax = Interlocked.Read(ref maxInProgressCount);
+                    computedMax = Math.Max(initialMax, currentInProgress);
+                } while (initialMax != Interlocked.CompareExchange(ref maxInProgressCount, computedMax, initialMax));
             }
 
             void SendCompleted(IConnection _)
@@ -214,13 +422,14 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             // Assert
 
-            Assert.True(await tcs.Task, "All sends were not started before timeout");
-            Assert.Equal(1, maxInProgressCount);
-            Assert.Equal(0, inProgressCount);
+            Assert.True(await tcs.Task, "All sends were not completed before timeout");
+            // Use Interlocked.Read for memory barrier consistency with the Interlocked writes above.
+            // With MaxDegreeOfParallelism=1 in DataflowConnectionPool, maxInProgressCount should never exceed 1.
+            Assert.Equal(1, Interlocked.Read(ref maxInProgressCount));
+            Assert.Equal(0, Interlocked.Read(ref inProgressCount));
         }
 
         [Theory]
-      //  [InlineData(2)]
         [InlineData(4)]
         public async Task SendAsync_MultipleConnections_SentSimultaneously(int connections)
         {
@@ -293,7 +502,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactoryMock = new Mock<IConnectionFactory>();
             connectionFactoryMock
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     connectionCount++;
@@ -381,7 +590,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactoryMock = new Mock<IConnectionFactory>();
             connectionFactoryMock
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connectionId = ++connectionCount;
@@ -414,6 +623,39 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
                 p => Assert.Contains((ulong)p, disposed));
         }
 
+        // NCBC-4454. RFC 0087: the reason the pool is disposed is recorded on each connection before it closes.
+        [Fact]
+        public async Task Dispose_WithAReason_RecordsItBeforeEachClose()
+        {
+            var calls = new System.Collections.Concurrent.ConcurrentDictionary<int, List<string>>();
+            var connectionCount = 0;
+            var connectionFactoryMock = new Mock<IConnectionFactory>();
+            connectionFactoryMock
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() =>
+                {
+                    var list = calls.GetOrAdd(Interlocked.Increment(ref connectionCount), _ => new List<string>());
+                    var connection = new Mock<IConnection>();
+                    connection
+                        .Setup(m => m.SetEnding(It.IsAny<KvConnectionEnding>()))
+                        .Callback((KvConnectionEnding e) => list.Add(e.Reason));
+                    connection
+                        .Setup(m => m.Dispose())
+                        .Callback(() => list.Add("dispose"));
+                    return connection.Object;
+                });
+
+            var pool = CreatePool(connectionFactory: connectionFactoryMock.Object);
+            pool.MinimumSize = 3;
+            pool.MaximumSize = 3;
+            await AssertCompleted(pool.InitializeAsync());
+
+            pool.Dispose(KvConnectionEnding.BucketClosed);
+
+            Assert.Equal(3, calls.Count);
+            Assert.All(calls.Values, list => Assert.Equal(new[] { "the bucket was closed", "dispose" }, list.Take(2)));
+        }
+
         #endregion
 
         #region Scale
@@ -427,7 +669,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -451,7 +693,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(connections, p => p.Verify(m => m.CloseAsync(It.IsAny<TimeSpan>()), Times.Never));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(pool.MinimumSize));
         }
 
@@ -464,7 +706,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -488,7 +730,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(connections, p => p.Verify(m => m.CloseAsync(It.IsAny<TimeSpan>()), Times.Never));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(4));
         }
 
@@ -501,7 +743,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -525,7 +767,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(connections, p => p.Verify(m => m.CloseAsync(It.IsAny<TimeSpan>()), Times.Never));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(pool.MaximumSize));
         }
 
@@ -538,7 +780,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -562,7 +804,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(connections, p => p.Verify(m => m.CloseAsync(It.IsAny<TimeSpan>()), Times.Never));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(pool.MaximumSize));
         }
 
@@ -575,7 +817,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -607,7 +849,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(closedConnections, p => Assert.DoesNotContain(p, pool.GetConnections()));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(5));
         }
 
@@ -616,21 +858,33 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
         {
             // Arrange
 
-            var isInClose = false;
-            var isClosed = false;
+            // NCBC-4111: Adding a TaskCompletionSource to track the CloseAsync execution state.
+            // CloseAsync is called as a fire-and-forget in ScaleAsync:
+            // ---------------------------
+            // #pragma warning disable 4014
+            // // Don't wait for close, let it happen in the background
+            // p.connection.Connection.CloseAsync(TimeSpan.FromMinutes(1));
+            // #pragma warning restore 4014
+            // ---------------------------
+            // So when ScaleAsync returns, the CloseAsync callback "may not" have started yet due to the Task scheduling.
+            // We can use RunContinuationsAsynchronously which prevents deadlocks when TrySetResult is called from the callback.
+            var closeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var closeCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
                     connection.Setup(m => m.CloseAsync(It.IsAny<TimeSpan>()))
                         .Callback(async (TimeSpan _) =>
                         {
-                            isInClose = true;
-                            await Task.Delay(TimeSpan.FromSeconds(5));
-                            isClosed = true;
+                            closeStarted.TrySetResult(true);
+                            // Use a long delay (30s) to ensure the test can check closeCompleted
+                            // before it finishes, even on slow CI machines
+                            await Task.Delay(TimeSpan.FromSeconds(30));
+                            closeCompleted.TrySetResult(true);
                         });
                     return connection.Object;
                 });
@@ -644,14 +898,22 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             // Act
 
-            Assert.False(isInClose);
-            Assert.False(isClosed);
+            Assert.False(closeStarted.Task.IsCompleted, "CloseAsync should not have started before ScaleAsync(-1)");
+            Assert.False(closeCompleted.Task.IsCompleted, "CloseAsync should not have completed before ScaleAsync(-1)");
+
             await pool.ScaleAsync(-1);
 
             // Assert
 
-            Assert.True(isInClose);
-            Assert.False(isClosed);
+            // Follow-up on NCBC-4111: Without this wait,
+            // the test could intermittently fail on slow Jenkins runners
+            var startedTask = await Task.WhenAny(closeStarted.Task, Task.Delay(TimeSpan.FromSeconds(30)));
+            Assert.True(startedTask == closeStarted.Task && await closeStarted.Task,
+                "CloseAsync should have started after ScaleAsync(-1) returned");
+
+            // Verify CloseAsync hasn't completed - this proves ScaleAsync returned without waiting
+            Assert.False(closeCompleted.Task.IsCompleted,
+                "CloseAsync should not have completed yet (ScaleAsync should not wait for close)");
         }
 
         [Fact]
@@ -664,7 +926,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -710,7 +972,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -734,7 +996,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(connections, p => p.Verify(m => m.CloseAsync(It.IsAny<TimeSpan>()), Times.Never));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(pool.MinimumSize));
         }
 
@@ -747,7 +1009,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             var connectionFactory = new Mock<IConnectionFactory>();
             connectionFactory
-                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() =>
                 {
                     var connection = new Mock<IConnection>();
@@ -779,7 +1041,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             Assert.All(closedConnections, p => Assert.DoesNotContain(p, pool.GetConnections()));
 
             connectionFactory.Verify(
-                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()),
+                m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()),
                 Times.Exactly(4));
         }
 
@@ -792,15 +1054,19 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             private DataFlowConnectionPool _innerPool;
 
             public StoppableDataFlowConnectionPool(IConnectionInitializer connectionInitializer, IConnectionFactory connectionFactory,
-                IConnectionPoolScaleController scaleController, IRedactor redactor, ILogger<DataFlowConnectionPool> logger,
+                IConnectionPoolScaleController scaleController, Redactor redactor, ILogger<DataFlowConnectionPool> logger,
                 uint kvSendQueueCapacity)
             {
-                _innerPool = new(connectionInitializer, connectionFactory, scaleController, redactor, logger, kvSendQueueCapacity);
+                _innerPool = new(connectionInitializer, connectionFactory, scaleController, redactor, logger,
+                    kvSendQueueCapacity);
             }
 
             public HostEndpointWithPort EndPoint => _innerPool.EndPoint;
 
             public int Size => _innerPool.Size;
+
+            public bool IsAwaitingFirstConnection => _innerPool.IsAwaitingFirstConnection;
+            public bool HasFailedFirstConnect => _innerPool.HasFailedFirstConnect;
 
             public int MinimumSize
             {
@@ -816,10 +1082,14 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
             public int PendingSends => _innerPool.PendingSends;
 
+            public bool IsTrackedForDiagnostics => _innerPool.IsTrackedForDiagnostics;
+
             public void Dispose()
             {
                 _innerPool.Dispose();
             }
+
+            public void Dispose(KvConnectionEnding ending) => _innerPool.Dispose(ending);
 
             public ValueTask<IAsyncDisposable> FreezePoolAsync(CancellationToken cancellationToken = default)
             {
@@ -841,11 +1111,6 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
                 return _innerPool.ScaleAsync(delta);
             }
 
-            public Task SelectBucketAsync(string name, CancellationToken cancellationToken = default)
-            {
-                return _innerPool.SelectBucketAsync(name, cancellationToken);
-            }
-
             public Task SendAsync(IOperation op, CancellationToken cancellationToken = default)
             {
                 return _innerPool.SendAsync(op, cancellationToken);
@@ -860,7 +1125,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
         }
 
         private StoppableDataFlowConnectionPool CreatePool(IConnectionInitializer connectionInitializer = null,
-            IConnectionFactory connectionFactory = null)
+            IConnectionFactory connectionFactory = null, IConnectionPoolScaleController scaleController = null)
         {
             if (connectionInitializer == null)
             {
@@ -875,15 +1140,15 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
             {
                 var connectionFactoryMock = new Mock<IConnectionFactory>();
                 connectionFactoryMock
-                    .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<CancellationToken>()))
+                    .Setup(m => m.CreateAndConnectAsync(_hostEndpoint, It.IsAny<KvConnectAttempt>(), It.IsAny<CancellationToken>()))
                     .ReturnsAsync(() => new Mock<IConnection>().Object);
 
                 connectionFactory = connectionFactoryMock.Object;
             }
 
             return new StoppableDataFlowConnectionPool(connectionInitializer, connectionFactory,
-                new Mock<IConnectionPoolScaleController>().Object,
-                new Mock<IRedactor>().Object,
+                scaleController ?? new Mock<IConnectionPoolScaleController>().Object,
+                new Redactor(RedactionLevel.None),
                 new Logger(_testOutput),
                 new ClusterOptions().KvSendQueueCapacity);
         }
@@ -904,7 +1169,7 @@ namespace Couchbase.UnitTests.Core.IO.Connections.DataFlow
 
                 if (Delay > TimeSpan.Zero)
                 {
-                    await Task.Delay(Delay);
+                    await Task.Delay(Delay, cancellationToken);
                 }
 
                 SendComplete?.Invoke(connection);

@@ -93,6 +93,14 @@ namespace Couchbase.Core.IO.Connections.Channels
 
         public ChannelConnectionProcessor Start()
         {
+            // The pool can start a processor from its refill loop, which already suppresses the flow.
+            // Suppressing twice on one thread throws.
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                _ = Process();
+                return this;
+            }
+
             using (ExecutionContext.SuppressFlow())
             {
                 _ = Process();
@@ -108,6 +116,10 @@ namespace Couchbase.Core.IO.Connections.Channels
         {
             var token = _cts?.Token ?? default(CancellationToken);
 
+            // Also wake when the connection closes. Without this an idle processor only notices a dead
+            // connection when the next operation is queued, so the pool never replaces it in the meantime.
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token, Connection.ClosedToken);
+
             try
             {
                 // Avoid object[] heap allocations if trace logging is disabled
@@ -119,11 +131,11 @@ namespace Couchbase.Core.IO.Connections.Channels
                     return;
                 }
 
-                while (await _channelReader.WaitToReadAsync(token).ConfigureAwait(false))
+                while (await _channelReader.WaitToReadAsync(waitCts.Token).ConfigureAwait(false))
                 {
                     if (traceLogging)
                     {
-                        LogOperationsAvailable(Connection.ConnectionId);
+                        LogOperationsAvailable(Connection.ContextId);
                     }
 
                     // Check the connection to make sure the connection's alive before we take an item from the queue
@@ -145,14 +157,14 @@ namespace Couchbase.Core.IO.Connections.Channels
 
                             if (traceLogging)
                             {
-                                LogSendOperations("Sending", queueItem.Operation.Opaque, Connection.ConnectionId);
+                                LogSendOperations("Sending", queueItem.Operation.Opaque, Connection.ContextId);
                             }
 
                             await queueItem.SendAsync(Connection).ConfigureAwait(false);
 
                             if (traceLogging)
                             {
-                                LogSendOperations("Sent", queueItem.Operation.Opaque, Connection.ConnectionId);
+                                LogSendOperations("Sent", queueItem.Operation.Opaque, Connection.ContextId);
                             }
                         }
                         catch (OperationCanceledException)
@@ -174,26 +186,24 @@ namespace Couchbase.Core.IO.Connections.Channels
                     }
                 }
             }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                // The connection closed while we were waiting. Cancellation callbacks run inline on the
+                // thread that closed it, so yield before the cleanup below creates a replacement connection.
+                await Task.Yield();
+            }
             finally
             {
-                LogDoneProcessingOperations(Connection.ConnectionId, Connection.IsDead);
+                LogDoneProcessingOperations(Connection.ContextId, Connection.IsDead);
 
                 // Mark the connection processor complete
                 _completion.SetResult(true);
 
                 // Remove the connection, unless it we're completed (due to the pool closing or shrinking).
-                // This will cleanup references, and replace the connection if necessary.
+                // The pool then refills in the background.
                 if (token != CancellationToken.None && !token.IsCancellationRequested)
                 {
-                    try
-                    {
-                        await _connectionPool.RemoveConnectionAsync(this).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        //Ensure that any error thrown by RemoveConnectionAsync will not prevent Connection.CloseAsync
-                        LogConnectionNotRemoved(Connection.ConnectionId);
-                    }
+                    _connectionPool.RemoveConnection(this);
                 }
                 // Let in-flight operations finish, waiting up to one minute
                 await Connection.CloseAsync(CloseTimeout).ConfigureAwait(false);
@@ -218,17 +228,14 @@ namespace Couchbase.Core.IO.Connections.Channels
 
         #region Logging
 
-        [LoggerMessage(200, LogLevel.Information, "Connection {cid} was not removed.")]
-        private partial void LogConnectionNotRemoved(ulong cid);
-
-        [LoggerMessage(201, LogLevel.Information, "Done processing operations on {cid}, IsDead: {isDead}")]
-        private partial void LogDoneProcessingOperations(ulong cid, bool isDead);
+        [LoggerMessage(201, LogLevel.Debug, "Done processing operations on {cid}, IsDead: {isDead}")]
+        private partial void LogDoneProcessingOperations(string cid, bool isDead);
 
         [LoggerMessage(202, LogLevel.Trace, "{status} operation {opaque} on {cid}.")]
-        private partial void LogSendOperations(string status, uint opaque, ulong cid);
+        private partial void LogSendOperations(string status, uint opaque, string cid);
 
         [LoggerMessage(LoggingEvents.ChannelConnectionEvent, LogLevel.Trace, "Operations available for {cid}.")]
-        private partial void LogOperationsAvailable(ulong cid);
+        private partial void LogOperationsAvailable(string cid);
 
         #endregion
     }

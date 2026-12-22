@@ -6,6 +6,8 @@ using System.Linq;
 using System.Net.Security;
 using System.Runtime.Versioning;
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 using Couchbase.Core.CircuitBreakers;
 using Couchbase.Core.Compatibility;
 using Couchbase.Core.DI;
@@ -13,6 +15,7 @@ using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Diagnostics.Tracing.OrphanResponseReporting;
 using Couchbase.Core.Diagnostics.Tracing.ThresholdTracing;
+using Couchbase.Core.IO.Authentication;
 using Couchbase.Core.IO.Authentication.X509;
 using Couchbase.Core.IO.Compression;
 using Couchbase.Core.IO.Connections;
@@ -22,7 +25,10 @@ using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
 using Couchbase.Client.Transactions.Config;
+using Couchbase.Core.Diagnostics;
 using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
+using Couchbase.Core.Diagnostics.PeriodicStats;
+using Couchbase.Core.IO.Authentication.Authenticators;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -50,7 +56,9 @@ namespace Couchbase
                 ConnectionStringValue = value != null ? Couchbase.ConnectionString.Parse(value) : null;
                 if (!string.IsNullOrWhiteSpace(ConnectionStringValue?.Username))
                 {
+#pragma warning disable CS0618 // Type or member is obsolete
                     UserName = ConnectionStringValue!.Username;
+#pragma warning restore CS0618 // Type or member is obsolete
                 }
 
                 if (ConnectionStringValue != null)
@@ -115,6 +123,10 @@ namespace Couchbase
                     {
                         NumKvConnections = numKvConnections;
                     }
+                    if (ConnectionStringValue.TryGetParameter(CStringParams.MaxAllowedInstances, out int maxAllowedInstances))
+                    {
+                        MaxAllowedInstances = maxAllowedInstances;
+                    }
                     if (ConnectionStringValue.TryGetParameter(CStringParams.ViewTimeout, out TimeSpan viewTimeout))
                     {
                         ViewTimeout = viewTimeout;
@@ -155,6 +167,10 @@ namespace Couchbase
                     {
                         ConnectionStringValue.RandomizeSeedHosts = randomizeSeedNodes;
                     }
+                    if (ConnectionStringValue.TryGetParameter(CStringParams.EnableAppTelemetry, out bool enableAppTelemetry))
+                    {
+                        AppTelemetry.Enabled = enableAppTelemetry;
+                    }
                     if (ConnectionStringValue.TryGetParameter(CStringParams.AppTelemetryEndpoint, out string appTelemetryEndpoint))
                     {
                         AppTelemetry.Endpoint = new Uri(appTelemetryEndpoint);
@@ -171,6 +187,22 @@ namespace Couchbase
                     {
                         AppTelemetry.PingTimeout = appTelemetryPingTimeout;
                     }
+                    if (ConnectionStringValue.TryGetParameter(CStringParams.PeriodicStatsMode, out string periodicStatsMode))
+                    {
+                        PeriodicStats.Mode = PeriodicStatsOptions.ParseMode(periodicStatsMode);
+                    }
+                    if (ConnectionStringValue.TryGetParameter(CStringParams.PeriodicStatsInterval, out TimeSpan periodicStatsInterval))
+                    {
+                        PeriodicStats.Interval = periodicStatsInterval;
+                    }
+                    if (ConnectionStringValue.TryGetParameter(CStringParams.PeriodicStatsSubWindows, out int periodicStatsSubWindows))
+                    {
+                        PeriodicStats.SubWindows = periodicStatsSubWindows;
+                    }
+                    if (ConnectionStringValue.TryGetParameter(CStringParams.PeriodicStatsSampleEvery, out int periodicStatsSampleEvery))
+                    {
+                        PeriodicStats.SampleEvery = periodicStatsSampleEvery;
+                    }
                     if (ConnectionStringValue.TryGetParameter(CStringParams.PreferredServerGroup, out string serverGroup))
                     {
                         PreferredServerGroup = serverGroup;
@@ -179,8 +211,6 @@ namespace Couchbase
                     {
                         EnableTls = true;
                     }
-
-
                 }
             }
         }
@@ -296,6 +326,10 @@ namespace Couchbase
         /// <returns>
         /// A reference to this <see cref="ClusterOptions"/> object for method chaining.
         /// </returns>
+        /// <remarks>
+        /// DEPRECATED: Use <see cref="WithPasswordAuthentication"/> instead.
+        /// </remarks>
+        [Obsolete("Use WithPasswordAuthentication instead. This method will be removed in a future version.")]
         public ClusterOptions WithCredentials(string username, string password)
         {
             if (string.IsNullOrWhiteSpace(username))
@@ -312,6 +346,134 @@ namespace Couchbase
             Password = password;
             return this;
         }
+
+        #region New Authenticator API
+
+        /// <summary>
+        /// Sets the authenticator to use for authentication.
+        /// </summary>
+        /// <param name="authenticator">The authenticator to use.</param>
+        /// <returns>A reference to this <see cref="ClusterOptions"/> object for method chaining.</returns>
+        public ClusterOptions WithAuthenticator(IAuthenticator authenticator)
+        {
+            Authenticator = authenticator ?? throw new ArgumentNullException(nameof(authenticator));
+            return this;
+        }
+
+        /// <summary>
+        /// Configures password authentication with username and password credentials.
+        /// </summary>
+        /// <param name="username">The username.</param>
+        /// <param name="password">The password.</param>
+        /// <returns>A reference to this <see cref="ClusterOptions"/> object for method chaining.</returns>
+        public ClusterOptions WithPasswordAuthentication(string username, string password)
+        {
+            Authenticator = new PasswordAuthenticator(username, password);
+            return this;
+        }
+
+        /// <summary>
+        /// Configures certificate-based authentication (mTLS) using the specified certificate factory.
+        /// </summary>
+        /// <param name="certificateFactory">The certificate factory to use for providing client certificates.</param>
+        /// <returns>A reference to this <see cref="ClusterOptions"/> object for method chaining.</returns>
+        public ClusterOptions WithCertificateAuthentication(ICertificateFactory certificateFactory)
+        {
+            Authenticator = new CertificateAuthenticator(certificateFactory);
+            EnableTls = true;
+            return this;
+        }
+
+        /// <summary>
+        /// Configures JWT (JSON Web Token) authentication.
+        /// Automatically enables TLS as this is required for JWT authentication.
+        /// </summary>
+        /// <param name="token">The JWT token to use for authentication.</param>
+        /// <returns>A reference to this <see cref="ClusterOptions"/> object for method chaining.</returns>
+        [InterfaceStability(Level.Uncommitted)]
+        public ClusterOptions WithJwtAuthentication(string token)
+        {
+            Authenticator = new JwtAuthenticator(token);
+            EnableTls = true;
+            return this;
+        }
+
+        /// <summary>
+        /// Configures TLS settings for server certificate validation.
+        /// </summary>
+        /// <param name="configure">Action to configure TLS settings.</param>
+        /// <returns>A reference to this <see cref="ClusterOptions"/> object for method chaining.</returns>
+        public ClusterOptions WithTlsSettings(Action<TlsSettings> configure)
+        {
+            if (configure == null)
+            {
+                throw new ArgumentNullException(nameof(configure));
+            }
+
+            var settings = new TlsSettings();
+            configure(settings);
+            TlsSettings = settings;
+            return this;
+        }
+
+        /// <summary>
+        /// Configures trusted server CA certificates for server certificate validation.
+        /// </summary>
+        /// <param name="certificates">The server CA certificates to trust.</param>
+        /// <returns>A reference to this <see cref="ClusterOptions"/> object for method chaining.</returns>
+        /// <remarks>
+        /// <para>
+        /// Include the root CA of each chain to trust. An intermediate CA alone is not a trust anchor.
+        /// These certificates replace the bundled Capella CA.
+        /// </para>
+        /// <para>
+        /// The OS trust store is checked first. If it does not trust the chain, the SDK builds the chain again
+        /// against these certificates only.
+        /// </para>
+        /// <para>
+        /// The netstandard2.0 and netstandard2.1 builds do not use these certificates. Add the CA to the OS
+        /// trust store instead.
+        /// </para>
+        /// </remarks>
+        public ClusterOptions WithTrustedServerCertificates(X509Certificate2Collection certificates)
+        {
+            if (TlsSettings == null)
+            {
+                TlsSettings = new TlsSettings();
+            }
+            TlsSettings.TrustedServerCertificateFactory = new PredefinedCertificateFactory(certificates);
+            return this;
+        }
+
+        /// <summary>
+        /// Gets the effective authenticator, resolving backward compatibility with legacy properties.
+        /// Internals should call this instead of directly getting the ClusterOptions.Authenticator property.
+        /// </summary>
+        /// <returns>The effective authenticator to use.</returns>
+        internal IAuthenticator GetEffectiveAuthenticator()
+        {
+            if (Authenticator != null)
+            {
+                return Authenticator;
+            }
+
+#pragma warning disable CS0618 // Type or member is obsolete
+            if (X509CertificateFactory != null)
+            {
+                return Authenticator = new CertificateAuthenticator(X509CertificateFactory);
+            }
+
+            if (!string.IsNullOrEmpty(UserName))
+            {
+                return Authenticator = new PasswordAuthenticator(UserName!, Password ?? string.Empty);
+            }
+#pragma warning restore CS0618 // Type or member is obsolete
+
+            throw new InvalidConfigurationException(
+                "No authentication method is configured. Please set an IAuthenticator using ClusterOptions.WithAuthenticator or related fluent methods.");
+        }
+
+        #endregion
 
         /// <summary>
         /// The <see cref="ILoggerFactory"/> to use for logging.
@@ -653,7 +815,40 @@ namespace Couchbase
         /// </summary>
         public IRetryStrategy? RetryStrategy { get; set; } = new BestEffortRetryStrategy();
 
+        /// <summary>
+        /// The authenticator to use for authenticating connections to Couchbase Server.
+        /// This and the fluent methods <see cref="WithAuthenticator"/> are the preferred way to
+        /// configure authentication in the SDK.
+        /// </summary>
+        public IAuthenticator? Authenticator
+        {
+            get => Volatile.Read(ref field);
+            internal set => Interlocked.Exchange(ref field, value);
+        }
+
+        /// <summary>
+        /// TLS settings for server certificate validation.
+        /// </summary>
+        public TlsSettings TlsSettings { get; set; } = new ();
+
+        /// <summary>
+        /// The username for authentication.
+        /// </summary>
+        /// <remarks>
+        /// DEPRECATED: Use <see cref="Authenticator"/> with <see cref="PasswordAuthenticator"/> instead.
+        /// This property is maintained for backward compatibility.
+        /// </remarks>
+        [Obsolete("Use Authenticator with PasswordAuthenticator instead. This property will be removed in a future version.")]
         public string? UserName { get; set; }
+
+        /// <summary>
+        /// The password for authentication.
+        /// </summary>
+        /// <remarks>
+        /// DEPRECATED: Use <see cref="Authenticator"/> with <see cref="PasswordAuthenticator"/> instead.
+        /// This property is maintained for backward compatibility.
+        /// </remarks>
+        [Obsolete("Use Authenticator with PasswordAuthenticator instead. This property will be removed in a future version.")]
         public string? Password { get; set; }
 
         /// <summary>
@@ -665,6 +860,7 @@ namespace Couchbase
         //Foundation RFC conformance
         /// <summary>
         /// The time to wait while attempting to connect to a node’s KV service via a socket. Initial connection, reconnecting, node added, etc.
+        /// It covers all TCP connect attempts (see <see cref="ExperimentalOptions.MaxKvConnectAttempts"/>) and the TLS handshake.
         /// </summary>
         /// <remarks> The default is 10s.</remarks>
         public TimeSpan KvConnectTimeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -760,13 +956,22 @@ namespace Couchbase
         /// <summary>
         /// The time between querying the server for new cluster map revisions.
         /// </summary>
-        /// <remarks>The default is 2.5s.</remarks>
-        public TimeSpan ConfigPollInterval { get; set; } = TimeSpan.FromSeconds(2.5);
+        /// <remarks>The default is 2.5s. Set it to at most <see cref="int.MaxValue"/> milliseconds. Zero or less,
+        /// including <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>, turns polling off. With polling off, by
+        /// this value or by <see cref="EnableConfigPolling"/>, the SDK polls until its first cluster connection. That
+        /// poll uses this interval when it is positive, and 2.5s when it is zero or less.</remarks>
+        public TimeSpan ConfigPollInterval { get; set; } = DefaultConfigPollInterval;
+
+        internal static readonly TimeSpan DefaultConfigPollInterval = TimeSpan.FromSeconds(2.5);
+
+        internal static readonly TimeSpan DefaultConfigPollFloorInterval = TimeSpan.FromMilliseconds(50);
 
         /// <summary>
-        /// Not currently used.
+        /// The time between two config fetches while a bucket open waits for the vBucket map of a new bucket.
         /// </summary>
-        public TimeSpan ConfigPollFloorInterval { get; set; } = TimeSpan.FromMilliseconds(50);
+        /// <remarks>The default is 50ms. Zero or less, including
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>, uses the default.</remarks>
+        public TimeSpan ConfigPollFloorInterval { get; set; } = DefaultConfigPollFloorInterval;
 
         /// <summary>
         /// Not currently used.
@@ -786,6 +991,34 @@ namespace Couchbase
         /// A higher number of socket connections will increase the amount resources used by
         /// the server and harm performance.</remarks>
         public int MaxKvConnections { get; set; } = 5;
+
+        private int _maxAllowedInstances = 1;
+
+        /// <summary>
+        /// The number of <see cref="Cluster"/> objects for this connection string that can be open at once before the
+        /// SDK logs a warning. The default is 1.
+        /// </summary>
+        /// <remarks>
+        /// An application should create one Cluster object and reuse it. Many open Cluster objects are a common cause of
+        /// resource leaks. Raise this value if the application opens more on purpose. The connection string parameter
+        /// is <c>max_allowed_instances</c>.
+        /// </remarks>
+        /// <exception cref="Couchbase.Core.Exceptions.InvalidArgumentException">The value is negative.</exception>
+        [InterfaceStability(Level.Volatile)]
+        public int MaxAllowedInstances
+        {
+            get => _maxAllowedInstances;
+            set
+            {
+                if (value < 0)
+                {
+                    throw new Couchbase.Core.Exceptions.InvalidArgumentException(
+                        $"{nameof(MaxAllowedInstances)} must not be negative, and it is {value}.");
+                }
+
+                _maxAllowedInstances = value;
+            }
+        }
 
         /// <summary>
         /// Amount of time with no activity before a key/value connection is considered idle.
@@ -856,7 +1089,12 @@ namespace Couchbase
         /// <summary>
         /// A <see cref="System.Boolean"/> value that specifies whether the certificate revocation list is checked during authentication.
         /// </summary>
-        public bool EnableCertificateRevocation { get; set; }
+        public bool EnableCertificateRevocation
+        {
+            get => TlsSettings.EnableCertificateRevocation;
+            set => TlsSettings.EnableCertificateRevocation = value;
+
+        }
 
         /// <summary>
         /// Ignore CertificateNameMismatch and CertificateChainMismatch, since they happen together.
@@ -871,7 +1109,7 @@ namespace Couchbase
         /// <summary>
         /// Polls the server for cluster map configuration revision changes. This should always be enabled unless debugging the SDK.
         /// </summary>
-        /// <remarks>This is enabled by default.</remarks>
+        /// <remarks>This is enabled by default. When disabled, the SDK still polls until its first cluster connection.</remarks>
         public bool EnableConfigPolling { get; set; } = true;
 
         /// <summary>
@@ -888,13 +1126,19 @@ namespace Couchbase
         public bool EnableDnsSrvResolution { get; set; } = true;
 
         /// <summary>
-        /// Specifies the network resolution strategy to use for alternative network; used in some container
-        /// environments where there maybe internal and external addresses for connecting.
+        /// Names the network whose node addresses the SDK connects to. A node can have a default address and alternate
+        /// addresses, for example an external address for clients outside a container network.
         /// </summary>
-        /// <remarks>The default is "Auto"; Alternative addresses will be used if available.</remarks>
+        /// <remarks>
+        /// The default is <see cref="Couchbase.NetworkResolution.Auto"/>. The SDK then picks the network from the seed
+        /// hosts of the connection string. A seed that matches an address of a node picks the network of that address.
+        /// With no match the SDK uses the external addresses when a node has them, and the default addresses if not. A
+        /// new config does not change the pick. When the SDK bootstraps again from new DNS SRV records, it picks the
+        /// network again. The value can also be <see cref="Couchbase.NetworkResolution.Default"/>,
+        /// <see cref="Couchbase.NetworkResolution.External"/> or the name of a custom network. A node with no address
+        /// on the network gets no connection.
+        /// </remarks>
         public string NetworkResolution { get; set; } = Couchbase.NetworkResolution.Auto;
-        [CanBeNull] internal string? EffectiveNetworkResolution { get; set; }
-        internal bool HasNetworkResolution => !string.IsNullOrWhiteSpace(EffectiveNetworkResolution);
 
         /// <summary>
         /// Enables compression for key/value operations.
@@ -930,6 +1174,10 @@ namespace Couchbase
 
         public AppTelemetryOptions AppTelemetry { get; set; } = new();
 
+        /// <inheritdoc cref="PeriodicStatsOptions"/>
+        [InterfaceStability(Level.Volatile)]
+        public PeriodicStatsOptions PeriodicStats { get; set; } = new();
+
         /// <summary>
         /// Provides a default implementation of <see cref="ClusterOptions"/>.
         /// </summary>
@@ -950,7 +1198,12 @@ namespace Couchbase
         /// </remarks>
         /// <seealso cref="KvCertificateCallbackValidation"/>
         /// <seealso cref="HttpIgnoreRemoteCertificateMismatch"/>
-        public bool KvIgnoreRemoteCertificateNameMismatch { get; set; }
+        [Obsolete("Use TlsSettings.KvIgnoreRemoteCertificateNameMismatch instead. This property will be removed in a future version.")]
+        public bool KvIgnoreRemoteCertificateNameMismatch
+        {
+            get => TlsSettings.KvIgnoreRemoteCertificateNameMismatch;
+            set => TlsSettings.KvIgnoreRemoteCertificateNameMismatch = value;
+        }
 
         /// <summary>
         /// The default <see cref="RemoteCertificateValidationCallback"/> called by .NET to validate the TLS/SSL certificates being used for
@@ -961,7 +1214,12 @@ namespace Couchbase
         /// While it can be handy to simply <code>return true</code> for development against self-signed certificates,
         /// such a shortcut should never be used against a public-facing or production system.
         /// </remarks>
-        public RemoteCertificateValidationCallback? KvCertificateCallbackValidation { get; set; } = null;
+        [Obsolete("Use TlsSettings.KvCertificateValidationCallback instead. This property will be removed in a future version.")]
+        public RemoteCertificateValidationCallback? KvCertificateCallbackValidation
+        {
+            get => TlsSettings.KvCertificateValidationCallback;
+            set => TlsSettings.KvCertificateValidationCallback = value;
+        }
 
         /// <summary>
         /// Ignore CertificateNameMismatch and CertificateChainMismatch for HTTP services (Query, FTS, Analytics, etc), since they happen together.
@@ -973,7 +1231,12 @@ namespace Couchbase
         /// </remarks>
         /// <seealso cref="KvIgnoreRemoteCertificateNameMismatch"/>
         /// <seealso cref="HttpCertificateCallbackValidation"/>
-        public bool HttpIgnoreRemoteCertificateMismatch { get; set; }
+        [Obsolete("Use TlsSettings.HttpIgnoreRemoteCertificateNameMismatch instead. This property will be removed in a future version.")]
+        public bool HttpIgnoreRemoteCertificateMismatch
+        {
+            get => TlsSettings.HttpIgnoreRemoteCertificateNameMismatch;
+            set => TlsSettings.HttpIgnoreRemoteCertificateNameMismatch = value;
+        }
 
         /// <summary>
         /// The default RemoteCertificateValidationCallback called by .NET to validate the TLS/SSL certificates being used for
@@ -986,11 +1249,22 @@ namespace Couchbase
         /// such a shortcut should never be used against a public-facing or production system.
         /// </remarks>
         /// <seealso cref="KvCertificateCallbackValidation"/>
-        public RemoteCertificateValidationCallback? HttpCertificateCallbackValidation { get; set; } = null;
+        [Obsolete("Use TlsSettings.HttpCertificateCallbackValidation instead. This property will be removed in a future version.")]
+        public RemoteCertificateValidationCallback? HttpCertificateCallbackValidation
+        {
+            get => TlsSettings?.HttpCertificateValidationCallback;
+            set => TlsSettings.HttpCertificateValidationCallback = value;
+        }
 
         /// <summary>
         /// Gets or sets the <see cref="ICertificateFactory"/> to provide client certificates during TLS authentication.
         /// </summary>
+        /// <remarks>
+        /// DEPRECATED: Use <see cref="Authenticator"/> with <see cref="CertificateAuthenticator"/> instead,
+        /// and use <see cref="TlsSettings"/> for server certificate validation.
+        /// This property is maintained for backward compatibility.
+        /// </remarks>
+        [Obsolete("Use Authenticator with CertificateAuthenticator for client certs and TlsSettings for server CAs. This property will be removed in a future version.")]
         public ICertificateFactory? X509CertificateFactory { get; set; }
 
         /// <summary>
@@ -999,9 +1273,14 @@ namespace Couchbase
         /// <param name="certificateFactory">The certificate factory to use.</param>
         /// <returns>The ClusterOptions to continue configuration in a fluent style.</returns>
         /// <exception cref="NullReferenceException">The certificateFactory parameter cannot be null.</exception>
+        /// <remarks>
+        /// DEPRECATED: Use <see cref="WithCertificateAuthentication"/> instead.
+        /// </remarks>
+        [Obsolete("Use WithCertificateAuthentication instead. This method will be removed in a future version.")]
         public ClusterOptions WithX509CertificateFactory(ICertificateFactory certificateFactory)
         {
             X509CertificateFactory = certificateFactory ?? throw new NullReferenceException(nameof(certificateFactory));
+            Authenticator = new CertificateAuthenticator(certificateFactory);
             EnableTls = true;
             return this;
         }
@@ -1021,28 +1300,29 @@ namespace Couchbase
         /// <remarks>The default is false and the Hostname will be sent as the target host.</remarks>
         public bool ForceIpAsTargetHost { get; set; } = false;
 
-#if NET6_0_OR_GREATER
         /// <summary>
         /// Enabled SSL Protocols
         /// </summary>
-        /// <remarks>The defaults TLS1.2 and TLS1.3.  Earlier versions are considered insecure.</remarks>
-        public SslProtocols EnabledSslProtocols { get; set; } = SslProtocols.Tls12 | SslProtocols.Tls13;
-#else
-        /// <summary>
-        /// Enabled SSL Protocols
-        /// </summary>
-        /// <remarks>The defaults is TLS1.2, since earlier protocols are considered insecure.</remarks>
-        /// <remarks>If you are using .NET Framework 4.8 or later on Windows, you can add TLS 1.3.</remarks>
-        public SslProtocols EnabledSslProtocols { get; set; } = SslProtocols.Tls12;
+        /// <remarks>The defaults TLS1.2 and TLS1.3 if supported. Earlier versions are considered insecure.</remarks>
+        [Obsolete("Use TlsSettings.EnabledSslProtocols instead. This property will be removed in a future version.")]
+        public SslProtocols EnabledSslProtocols
+        {
+            get => TlsSettings.EnabledSslProtocols;
+            set => TlsSettings.EnabledSslProtocols = value;
 
-#endif
+        }
+        /// <summary>
+        /// Specifies which convention to use
+        /// </summary>
+        public ObservabilitySemanticConvention ObservabilitySemanticConvention { get; set; } =
+            ObservabilitySemanticConvention.Legacy;
 
 #if NETCOREAPP3_1_OR_GREATER
         /// <summary>
         /// List of enabled TLS Cipher Suites.  If not set, will use default .NET Cipher Suites
         /// </summary>
         [UnsupportedOSPlatform("windows")]
-        public List<TlsCipherSuite> EnabledTlsCipherSuites { get; set; } = new();
+        public List<TlsCipherSuite>? EnabledTlsCipherSuites { get; set; }
 
         [UnsupportedOSPlatformGuard("windows")]
         internal readonly bool PlatformSupportsCipherSuite = !OperatingSystem.IsWindows();
@@ -1062,6 +1342,17 @@ namespace Couchbase
             this.AddClusterService(this);
             this.AddClusterService(Logging ??= new NullLoggerFactory());
 
+            // ClusterContext registers its own. This covers a provider built without one.
+            if (!_services.ContainsKey(typeof(Couchbase.Core.SdkInstanceId)))
+            {
+                this.AddClusterService(new Couchbase.Core.SdkInstanceId());
+            }
+
+            if (!_services.ContainsKey(typeof(PeriodicStatsSource)))
+            {
+                this.AddClusterService(new PeriodicStatsSource());
+            }
+
 #region Tracing & Metrics
 
             this.AddClusterService(LoggingMeterOptions);
@@ -1079,7 +1370,7 @@ namespace Couchbase
 
             //set the tracer to be used
             //If the tracer is not NoopRequestTracer, wrap it in order to add ClusterLabels if provided by the cluster configs
-            this.AddClusterService(TracingOptions is { Enabled: true, RequestTracer: not NoopRequestTracer } ? new RequestTracerWrapper(TracingOptions.RequestTracer, null) : NoopRequestTracer.Instance);
+            this.AddClusterService(RequestTracerWrapper.Create(this));
 
             #endregion
 
@@ -1115,7 +1406,33 @@ namespace Couchbase
                 this.AddClusterService(RetryStrategy);
             }
 
+            DiscardReplacedRedactor();
+
             return new CouchbaseServiceProvider(_services);
+        }
+
+        /// <summary>
+        /// Discards a custom <see cref="IRedactor"/> registration and warns about it. A replacement cannot
+        /// take effect, and leaving it registered would only make <see cref="ICluster.ClusterServices"/>
+        /// hand back a redactor the SDK does not use. <see cref="IRequestTracer"/> is already treated this
+        /// way, being likewise configured through options rather than by registration.
+        /// </summary>
+        private void DiscardReplacedRedactor()
+        {
+            // DefaultServices registers one factory object under both keys, so they differ only if
+            // something has overwritten IRedactor.
+            if (!_services.TryGetValue(typeof(IRedactor), out var registered)
+                || !_services.TryGetValue(typeof(Redactor), out var builtIn)
+                || ReferenceEquals(registered, builtIn))
+            {
+                return;
+            }
+
+            _services[typeof(IRedactor)] = builtIn;
+
+            (Logging ?? NullLoggerFactory.Instance).CreateLogger<ClusterOptions>().LogWarning(
+                "A custom IRedactor was registered. The SDK redacts through its own redactor, so the " +
+                "registration has been ignored. Use ClusterOptions.RedactionLevel to control log redaction.");
         }
 
         /// <summary>

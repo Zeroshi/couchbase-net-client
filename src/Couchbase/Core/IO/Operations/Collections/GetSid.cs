@@ -5,6 +5,10 @@ namespace Couchbase.Core.IO.Operations.Collections
 {
     internal sealed class GetSid : OperationBase<uint?>
     {
+        /// <inheritdoc />
+        // the key is the scope name.
+        internal override bool RequiresCollectionId => false;
+
         public override bool RequiresVBucketId => false;
 
         public override OpCode OpCode => OpCode.GetSidByName;
@@ -29,11 +33,11 @@ namespace Couchbase.Core.IO.Operations.Collections
             return 0u;
         }
 
-        protected override void WriteExtras(OperationBuilder builder)
+        internal override void WriteExtras(OperationBuilder builder)
         {
         }
 
-        protected override void WriteBody(OperationBuilder builder)
+        internal override void WriteBody(OperationBuilder builder)
         {
         }
     }

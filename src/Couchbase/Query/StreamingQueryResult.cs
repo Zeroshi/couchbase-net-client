@@ -4,9 +4,11 @@ using System.IO;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.Query;
 using Couchbase.Core.IO.Serializers;
+using Couchbase.Query.Conversational;
 using Couchbase.Utils;
 
 #nullable enable
@@ -76,9 +78,15 @@ namespace Couchbase.Query
         }
 
         /// <inheritdoc />
-#pragma warning disable 8425
-        public override async IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
-#pragma warning restore 8425
+        public override IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            var rows = ReadRowsAsync(cancellationToken);
+            return Stats is null
+                ? rows
+                : new ErrorCountingEnumerator<T>(rows, Stats, StatsService.Query);
+        }
+
+        private async IAsyncEnumerator<T> ReadRowsAsync(CancellationToken cancellationToken)
         {
             if (_hasReadResult)
             {
@@ -199,9 +207,23 @@ namespace Couchbase.Query
                             .ToDynamic();
                         break;
                     case "metrics":
-                        MetaData.Metrics =
-                            (await _reader.ReadObjectAsync<MetricsData>(cancellationToken).ConfigureAwait(false))
-                            .ToMetrics();
+                        var metrics = await _reader.ReadObjectAsync<MetricsData>(cancellationToken).ConfigureAwait(false);
+                        MetaData.Metrics = metrics.ToMetrics();
+                        NaturalLanguage.ReadMetrics(metrics);
+                        break;
+                    case "generated_statement" when _reader.ValueType == typeof(string):
+                        NaturalLanguage.GeneratedStatement = _reader.Value?.ToString();
+                        break;
+                    case "requestTokens":
+                        NaturalLanguage.RequestTokens =
+                            await _reader.ReadObjectAsync<TokenUsage>(cancellationToken).ConfigureAwait(false);
+                        break;
+                    case "chatTokens":
+                        NaturalLanguage.ChatTokens =
+                            await _reader.ReadObjectAsync<TokenUsage>(cancellationToken).ConfigureAwait(false);
+                        break;
+                    case "chatId" when _reader.ValueType == typeof(string):
+                        NaturalLanguage.ChatId = _reader.Value?.ToString();
                         break;
                     case "results":
                         if (this.Success)

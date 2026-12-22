@@ -11,11 +11,13 @@ using Couchbase.Management.Query;
 using Couchbase.Management.Search;
 using Couchbase.Management.Views;
 using Couchbase.Query;
+using Couchbase.Test.Common.Fixtures;
 using Couchbase.Views;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Xunit;
 using Xunit.Abstractions;
+#pragma warning disable CS0618 // Type or member is obsolete
 
 namespace Couchbase.IntegrationTests.Management
 {

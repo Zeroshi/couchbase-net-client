@@ -1,7 +1,6 @@
 <Project>
   <PropertyGroup>
     <LangVersion>14</LangVersion>
-    <CheckEolTargetFramework>false</CheckEolTargetFramework> <!-- Don't warn about EOL target frameworks like netcoreapp2.1 -->
 
     <Authors>Couchbase, Inc.</Authors>
     <Company>Couchbase, Inc.</Company>
@@ -20,7 +19,7 @@
   </PropertyGroup>
   <PropertyGroup>
     <!-- update this after a release-->
-    <CouchbaseNetClientReleasedVersion>3.9.0-rc</CouchbaseNetClientReleasedVersion>
+    <CouchbaseNetClientReleasedVersion>3.10.2</CouchbaseNetClientReleasedVersion>
   </PropertyGroup>
   <PropertyGroup>
     <!-- libraries typically include NetStandardTargets for widest use cases -->
@@ -47,6 +46,16 @@
       <Visible>false</Visible>
     </None>
   </ItemGroup>
+
+  <!-- Static analysis -->
+  <PropertyGroup>
+    <!-- The SDK turns these on for net5.0+ only, so set it explicitly to cover netstandard too. -->
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+
+    <!-- A warning anywhere in the repository fails the build. The FIT performer opts out in its
+         own nested props, which is the one deliberate exemption. -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
 
   <!-- AOT analysis -->
   <PropertyGroup>

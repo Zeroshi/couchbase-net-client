@@ -1,3 +1,4 @@
+using System;
 using System.ComponentModel;
 
 namespace Couchbase.Core.IO.Authentication
@@ -14,7 +15,7 @@ namespace Couchbase.Core.IO.Authentication
         ScramSha512,
 
         /// <summary>
-        /// The username and password will be sent encrypted using salted Sha256 and will not be human-readable on the wire.
+        /// The username and password will be sent encrypted using salted Sha256 and will not be human-readable on the wir  e.
         /// </summary>
         [Description("SCRAM-SHA256")]
         ScramSha256,
@@ -22,12 +23,24 @@ namespace Couchbase.Core.IO.Authentication
         /// <summary>
         /// The username and password will be sent encrypted using salted Sha1 and will not be human-readable on the wire.
         /// </summary>
+        /// <remarks>
+        /// Use <see cref="ScramSha256"/> or <see cref="ScramSha512"/> instead.
+        /// </remarks>
+        [Obsolete("SCRAM-SHA1 is deprecated. " +
+                  "Use MechanismType.ScramSha256 or MechanismType.ScramSha512 instead. " +
+                  "On netstandard2.x targets ScramSha1 remains the only supported non-TLS mechanism " +
+                  "because Rfc2898DeriveBytes does not support SHA-256/512 PBKDF2 prior to .NET 8.")]
         [Description("SCRAM-SHA1")]
         ScramSha1,
 
         /// <summary>
         /// The username and password will be sent encrypted using CramMD5 and will not be human-readable on the wire.
         /// </summary>
+        /// <remarks>
+        /// CRAM-MD5 relies on MD5 which is cryptographically broken. Use <see cref="ScramSha256"/> or <see cref="ScramSha512"/> instead.
+        /// </remarks>
+        [Obsolete("CRAM-MD5 is deprecated due to MD5's cryptographic weaknesses. " +
+                  "Use MechanismType.ScramSha256 or MechanismType.ScramSha512 instead.", error: true)]
         [Description("CRAM-MD5")]
         CramMd5,
 
@@ -35,7 +48,13 @@ namespace Couchbase.Core.IO.Authentication
         /// The username and password will be sent using human-readable plain text.
         /// </summary>
         [Description("PLAIN")]
-        Plain
+        Plain,
+
+        /// <summary>
+        /// OAuth 2.0 Bearer token authentication (JWT).
+        /// </summary>
+        [Description("OAUTHBEARER")]
+        OAuthBearer
     }
 }
 

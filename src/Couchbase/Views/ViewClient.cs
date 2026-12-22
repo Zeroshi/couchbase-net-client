@@ -1,34 +1,42 @@
 using System;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.View;
 using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Logging;
+using Couchbase.Utils;
 using Microsoft.Extensions.Logging;
 
 #nullable enable
 
 namespace Couchbase.Views
 {
+    [Obsolete("The View service has been deprecated use the Query service instead.")]
     internal sealed class ViewClient : HttpServiceBase, IViewClient
     {
+        /// <inheritdoc />
+        protected override StatsService StatsService => StatsService.Views;
+
         private readonly ITypeSerializer _serializer;
         private readonly ILogger<ViewClient> _logger;
-        private readonly IRedactor _redactor;
+        private readonly Redactor _redactor;
         private readonly IRequestTracer _tracer;
         private const string Success = "Success";
 
         public ViewClient(ICouchbaseHttpClientFactory httpClientFactory,
             ITypeSerializer serializer,
             ILogger<ViewClient> logger,
-            IRedactor redactor,
+            Redactor redactor,
             IRequestTracer tracer)
             : base(httpClientFactory)
         {
@@ -46,6 +54,13 @@ namespace Couchbase.Views
 
             var uri = query.RawUri();
             rootSpan.WithRemoteAddress(uri);
+
+            var requestStopwatch = LightweightStopwatch.StartNew();
+            TimeSpan? operationElapsed;
+
+            var success = false;
+            try
+            {
 
             using var encodingSpan = rootSpan.EncodingSpan();
 
@@ -71,9 +86,12 @@ namespace Couchbase.Views
                     {
                         Content = content
                     };
+                    HttpRequestPhases.Attach(request, (query as ViewQuery)?.Phases);
 
+                    requestStopwatch.Restart();
                     var response = await httpClient.SendAsync(request, HttpClientFactory.DefaultCompletionOption, query.Token)
                         .ConfigureAwait(false);
+                    operationElapsed = requestStopwatch.Elapsed;
                     dispatchSpan.Dispose();
 
                     var serializer = query.Serializer ?? _serializer;
@@ -126,20 +144,24 @@ namespace Couchbase.Views
 
                         await viewResult.InitializeAsync().ConfigureAwait(false);
 
+                        var errorContext = new ViewContextError
+                        {
+                            DesignDocumentName = _redactor.MetaDataString(query.DesignDocName),
+                            ViewName = _redactor.MetaDataString(query.ViewName),
+                            ClientContextId = query.ClientContextId,
+                            HttpStatus = response.StatusCode,
+                            Errors = viewResult.Message
+                        };
+
                         if (viewResult.ShouldRetry())
                         {
                             viewResult.NoRetryException = new CouchbaseException()
                             {
-                                Context = new ViewContextError
-                                {
-                                    DesignDocumentName = query.DesignDocName,
-                                    ViewName = query.ViewName,
-                                    ClientContextId = query.ClientContextId,
-                                    HttpStatus = response.StatusCode,
-                                    Errors = viewResult.Message
-                                }
+                                Context = errorContext
                             };
                             UpdateLastActivity();
+                            rootSpan.SetStatus(RequestSpanStatusCode.Ok);
+                            success = true;
                             return viewResult;
                         }
 
@@ -147,14 +169,16 @@ namespace Couchbase.Views
                         {
                             throw new ViewNotFoundException("The queried view is not found on the server.")
                             {
-                                Context = new ViewContextError
-                                {
-                                    DesignDocumentName = query.DesignDocName,
-                                    ViewName = query.ViewName,
-                                    ClientContextId = query.ClientContextId,
-                                    HttpStatus = response.StatusCode,
-                                    Errors = viewResult.Message
-                                }
+                                Context = errorContext
+                            };
+                        }
+
+                        // RFC 58: an HTTP 400 is an invalid argument.
+                        if (response.StatusCode == HttpStatusCode.BadRequest)
+                        {
+                            throw new InvalidArgumentException(viewResult.Message)
+                            {
+                                Context = errorContext
                             };
                         }
                     }
@@ -169,43 +193,40 @@ namespace Couchbase.Views
                     throw;
                 }
             }
-            catch (OperationCanceledException e)
+            catch (Exception e) when (e is OperationCanceledException || e is HttpRequestException)
             {
-                //treat as an orphaned response
-                rootSpan.LogOrphaned();
-
-                _logger.LogDebug(LoggingEvents.ViewEvent, e, "View request timeout.");
-                throw new AmbiguousTimeoutException("The view query was timed out via the Token.", e)
+                operationElapsed = requestStopwatch.Elapsed;
+                var context = new ViewContextError
                 {
-                    Context = new ViewContextError
-                    {
-                        DesignDocumentName = query.DesignDocName,
-                        ViewName = query.ViewName,
-                        ClientContextId = query.ClientContextId,
-                        HttpStatus = HttpStatusCode.RequestTimeout
-                    }
+                    DesignDocumentName = _redactor.MetaDataString(query.DesignDocName),
+                    ViewName = _redactor.MetaDataString(query.ViewName),
+                    ClientContextId = query.ClientContextId,
+                    HttpStatus = HttpStatusCode.RequestTimeout
                 };
-            }
-            catch (HttpRequestException e)
-            {
-                //treat as an orphaned response
-                rootSpan.LogOrphaned();
 
-                _logger.LogDebug(LoggingEvents.QueryEvent, e, "View request cancelled.");
-                throw new RequestCanceledException("The view query was canceled.", e)
-                {
-                    Context = new ViewContextError
-                    {
-                        DesignDocumentName = query.DesignDocName,
-                        ViewName = query.ViewName,
-                        ClientContextId = query.ClientContextId,
-                        HttpStatus = HttpStatusCode.RequestTimeout
-                    }
-                };
+                throw HandleHttpException(
+                    e,
+                    rootSpan,
+                    operationElapsed,
+                    true, // View queries are non-mutating, so UnambiguousTimeoutException
+                    context,
+                    _logger);
             }
 
             UpdateLastActivity();
+            rootSpan.SetStatus(RequestSpanStatusCode.Ok);
+            success = true;
+            viewResult.Stats = RowErrorStats;
             return viewResult;
+
+            }
+            finally
+            {
+                if (!success)
+                {
+                    rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                }
+            }
         }
 
         private static HttpStatusCode GetStatusCode(string message)

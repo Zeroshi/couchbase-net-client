@@ -38,27 +38,28 @@ namespace Couchbase.UnitTests.Core.IO.Errors
             var mockConnectionPool = new Mock<IConnectionPool>();
             mockConnectionPool
                 .Setup(m => m.SendAsync(It.IsAny<IOperation>(), It.IsAny<CancellationToken>()))
-                .Returns((IOperation operation, CancellationToken _) => operation.SendAsync(mockConnection.Object));
+                .Returns((IOperation operation, CancellationToken ct) => operation.SendAsync(mockConnection.Object, ct));
 
             var mockConnectionPoolFactory = new Mock<IConnectionPoolFactory>();
             mockConnectionPoolFactory
-                .Setup(m => m.Create(It.IsAny<ClusterNode>()))
+                .Setup(m => m.Create(It.IsAny<IConnectionInitializer>(), It.IsAny<string>()))
                 .Returns(mockConnectionPool.Object);
 
             var node = new ClusterNode(new ClusterContext(new CancellationTokenSource(),
-                    new ClusterOptions()), mockConnectionPoolFactory.Object,
+                    new ClusterOptions().WithPasswordAuthentication("username", "password")), mockConnectionPoolFactory.Object,
                 new Mock<ILogger<ClusterNode>>().Object,
                 new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
                 new Mock<ICircuitBreaker>().Object,
                 new Mock<ISaslMechanismFactory>().Object,
-                new TypedRedactor(RedactionLevel.None),
+                new Redactor(RedactionLevel.None),
                 new HostEndpointWithPort("127.0.0.1", 11210),
                 new NodeAdapter
                 {
                     Hostname = "127.0.0.1"
                 },
                 NoopRequestTracer.Instance,
-                new Mock<IOperationConfigurator>().Object)
+                new Mock<IOperationConfigurator>().Object,
+                new Mock<ILogger<KvConnectionInitializer>>().Object)
             {
                 ErrorMap = errorMap
             };
@@ -71,7 +72,7 @@ namespace Couchbase.UnitTests.Core.IO.Errors
 
             try
             {
-                await node.SendAsync(insert).ConfigureAwait(false);
+                await node.SendAsync(insert);
             }
             catch (DocumentExistsException e)
             {
@@ -101,27 +102,28 @@ namespace Couchbase.UnitTests.Core.IO.Errors
             var mockConnectionPool = new Mock<IConnectionPool>();
             mockConnectionPool
                 .Setup(m => m.SendAsync(It.IsAny<IOperation>(), It.IsAny<CancellationToken>()))
-                .Returns((IOperation operation, CancellationToken _) => operation.SendAsync(mockConnection.Object));
+                .Returns((IOperation operation, CancellationToken ct) => operation.SendAsync(mockConnection.Object, ct));
 
             var mockConnectionPoolFactory = new Mock<IConnectionPoolFactory>();
             mockConnectionPoolFactory
-                .Setup(m => m.Create(It.IsAny<ClusterNode>()))
+                .Setup(m => m.Create(It.IsAny<IConnectionInitializer>(), It.IsAny<string>()))
                 .Returns(mockConnectionPool.Object);
 
             var node = new ClusterNode(new ClusterContext(new CancellationTokenSource(),
-                    new ClusterOptions()), mockConnectionPoolFactory.Object,
+                    new ClusterOptions().WithPasswordAuthentication("username", "password")), mockConnectionPoolFactory.Object,
                 new Mock<ILogger<ClusterNode>>().Object,
                 new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
                 new Mock<ICircuitBreaker>().Object,
                 new Mock<ISaslMechanismFactory>().Object,
-                new TypedRedactor(RedactionLevel.None),
+                new Redactor(RedactionLevel.None),
                 new HostEndpointWithPort("127.0.0.1", 11210),
                 new NodeAdapter
                 {
                     Hostname = "127.0.0.1"
                 },
                 NoopRequestTracer.Instance,
-                new Mock<IOperationConfigurator>().Object)
+                new Mock<IOperationConfigurator>().Object,
+                new Mock<ILogger<KvConnectionInitializer>>().Object)
             {
                 ErrorMap = errorMap
             };
@@ -134,7 +136,7 @@ namespace Couchbase.UnitTests.Core.IO.Errors
 
             try
             {
-                await node.SendAsync(insert).ConfigureAwait(false);
+                await node.SendAsync(insert);
             }
             catch (CouchbaseException e)
             {

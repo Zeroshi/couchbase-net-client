@@ -3,6 +3,7 @@ using System;
 using System.Threading.Tasks;
 using Couchbase.Analytics;
 using Couchbase.Core.Diagnostics.Tracing;
+using Couchbase.Core.IO.Compression;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Retry;
 using Couchbase.Query;
@@ -31,7 +32,9 @@ public class BucketTests
     public async Task Throw_FeatureNotAvailableException_ViewQueryAsync()
     {
         var bucket = await CreateBucket();
+#pragma warning disable CS0618 // Type or member is obsolete
         await Assert.ThrowsAsync<FeatureNotAvailableException>(async () => await bucket.ViewQueryAsync<object, string>("", ""));
+#pragma warning restore CS0618 // Type or member is obsolete
     }
 
     [Fact]
@@ -45,14 +48,19 @@ public class BucketTests
     public async Task Throw_FeatureNotAvailableException_ViewIndexes()
     {
         var bucket = await CreateBucket();
+#pragma warning disable CS0618 // Type or member is obsolete
         Assert.Throws<FeatureNotAvailableException>(() => bucket.ViewIndexes);
+#pragma warning restore CS0618 // Type or member is obsolete
     }
 
     [Fact]
-    public async Task Throw_FeatureNotAvailableException_WaitUntileReadyAsync()
+    public async Task WaitUntilReadyAsync_ZeroTimeout_ThrowsUnambiguousTimeout()
     {
+        // NCBC-4269 / RFC 77 CNG-1: bucket WaitUntilReady now delegates to the cluster health check
+        // (no longer FeatureNotAvailable). A non-positive timeout has already elapsed. Delegation and
+        // the serving/retry paths are covered in StellarWaitUntilReadyTests.
         var bucket = await CreateBucket();
-        await Assert.ThrowsAsync<FeatureNotAvailableException>(async () => await bucket.WaitUntilReadyAsync(TimeSpan.Zero));
+        await Assert.ThrowsAsync<UnambiguousTimeoutException>(async () => await bucket.WaitUntilReadyAsync(TimeSpan.Zero));
     }
 
     private async Task<IBucket> CreateBucket()
@@ -192,12 +200,12 @@ public class BucketTests
         var requestTracer = new Mock<IRequestTracer>();
         var typeSerializer = new Mock<ITypeSerializer>();
         var clusterOptions = new ClusterOptions();
-        var channelCredentials = new ClusterChannelCredentials(clusterOptions);
         var requestOrchestrator = new Mock<IRetryOrchestrator>();
+        var compressor = new Mock<IOperationCompressor>();
 
         return new StellarCluster(bucketManager.Object, searchIndexManager.Object, queryIndexManager.Object,
-            queryServiceClient.Object, analyticsClient.Object, searchClient.Object, metaData, channelCredentials,
-            requestTracer.Object, channel, typeSerializer.Object, requestOrchestrator.Object, clusterOptions);
+            queryServiceClient.Object, analyticsClient.Object, searchClient.Object, metaData,
+            requestTracer.Object, channel, typeSerializer.Object, requestOrchestrator.Object, clusterOptions, compressor.Object);
     }
 }
 #endif

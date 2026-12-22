@@ -78,10 +78,8 @@ namespace Couchbase.UnitTests.Diagnostics
             //arrange
 
             var options = new WaitUntilReadyOptions();
-            var clusterContext = new ClusterContext()
-            {
-                GlobalConfig = new BucketConfig()
-            };
+            var clusterContext = new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password"));
+            clusterContext.Topology.GlobalConfig = new ClusterConfig();
 
             //act
             var serviceTypes = options.EffectiveServiceTypes(clusterContext).ToList();
@@ -98,10 +96,10 @@ namespace Couchbase.UnitTests.Diagnostics
             //arrange
 
             var options = new WaitUntilReadyOptions();
-            var clusterContext = new ClusterContext();
-            clusterContext.AddNode(new MockClusterNode() { HasKv = true });
-            clusterContext.AddNode(new MockClusterNode() { HasKv = true, HasQuery = true });
-            clusterContext.AddNode(new MockClusterNode() { HasAnalytics = true });
+            var clusterContext = new ClusterContext(null, new  ClusterOptions().WithPasswordAuthentication("username", "password"));
+            clusterContext.Topology.AddNode(new MockClusterNode() { HasKv = true });
+            clusterContext.Topology.AddNode(new MockClusterNode() { HasKv = true, HasQuery = true });
+            clusterContext.Topology.AddNode(new MockClusterNode() { HasAnalytics = true });
 
             //act
             var serviceTypes = options.EffectiveServiceTypes(clusterContext).ToList();
@@ -127,6 +125,8 @@ namespace Couchbase.UnitTests.Diagnostics
             public bool HasEventing { get; internal set; } = false;
             public bool HasManagement { get; internal set; } = false;
 
+            public void Dispose(Couchbase.Core.IO.Connections.KvConnectionEnding ending) => Dispose();
+
             public void Dispose()
             {
                 throw new NotImplementedException();
@@ -148,31 +148,32 @@ namespace Couchbase.UnitTests.Diagnostics
             public ErrorMap ErrorMap { get; set; }
             public ServerFeatureSet ServerFeatures { get; }
             public IConnectionPool ConnectionPool { get; }
-            public List<Exception> Exceptions { get; set; }
             public Task HelloHello()
             {
                 throw new NotImplementedException();
             }
 
-            public bool IsAssigned { get; }
-
             public DateTime? LastViewActivity { get; }
             public DateTime? LastQueryActivity { get; }
             public DateTime? LastSearchActivity { get; }
             public DateTime? LastAnalyticsActivity { get; }
-            public DateTime? LastKvActivity { get; }
             public DateTime? LastEventingActivity { get; }
             public Task<Manifest> GetManifest()
             {
                 throw new NotImplementedException();
             }
 
-            public Task SelectBucketAsync(string bucketName, CancellationToken cancellationToken = default)
+            public Task<ClusterConfig> GetClusterConfig(ConfigVersion? configVersion = default, TimeSpan? timeout = default, CancellationToken cancellationToken = default)
             {
                 throw new NotImplementedException();
             }
 
-            public Task<BucketConfig> GetClusterMap(ConfigVersion? configVersion = default, CancellationToken cancellationToken = default)
+            public Task<BucketConfig> GetBucketConfig(ConfigVersion? configVersion = default, TimeSpan? timeout = default, CancellationToken cancellationToken = default)
+            {
+                throw new NotImplementedException();
+            }
+
+            public Task<ClusterConfig> GetClusterConfigAndPickNetwork(CancellationToken cancellationToken)
             {
                 throw new NotImplementedException();
             }
@@ -192,9 +193,20 @@ namespace Couchbase.UnitTests.Diagnostics
                 throw new NotImplementedException();
             }
 
-            public event NotifyCollectionChangedEventHandler KeyEndPointsChanged;
+            public event NotifyCollectionChangedEventHandler KeyEndPointsChanged = delegate { };
 
             public bool IsDead { get; }
+            public bool IsAwaitingFirstConnection { get; }
+            public bool HasFailedFirstConnect { get; }
+
+            public void ForgetNodesAdapterVersion()
+            {
+            }
+
+            public Task ReauthenticateKvConnectionsAsync(CancellationToken cancellationToken = default)
+            {
+                throw new NotImplementedException();
+            }
 
             #endregion
         }

@@ -5,6 +5,10 @@ namespace Couchbase.Core.IO.Operations.RangeScan
 {
     internal sealed class RangeScanCreate : OperationBase<IScanTypeExt>, IPreMappedVBucketOperation
     {
+        /// <inheritdoc />
+        // writes no key - the collection travels in the body.
+        internal override bool RequiresCollectionId => false;
+
         //https://github.com/couchbase/kv_engine/blob/master/docs/range_scans/range_scan_create.md
 
         public override bool RequiresVBucketId => true;
@@ -13,19 +17,19 @@ namespace Couchbase.Core.IO.Operations.RangeScan
 
         public bool KeyOnly { private get; set; }
 
-        protected override void WriteExtras(OperationBuilder builder)
+        internal override void WriteExtras(OperationBuilder builder)
         {
             //no extras
         }
 
-        protected override void WriteKey(OperationBuilder builder)
+        internal override void WriteKey(OperationBuilder builder, bool collectionsEnabled)
         {
             //no key
         }
 
         protected override bool SupportsJsonDataType => true;
 
-        protected override void WriteBody(OperationBuilder builder)
+        internal override void WriteBody(OperationBuilder builder)
         {
             Content.CollectionName = Cid?.ToString("x") ?? "";
             Content.Serialize(KeyOnly, Timeout, MutationToken, builder);

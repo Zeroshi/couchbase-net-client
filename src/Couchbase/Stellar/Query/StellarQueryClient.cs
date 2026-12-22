@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Couchbase.Core.Configuration.Server;
+using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Retry;
 using Couchbase.Protostellar.Query.V1;
@@ -23,9 +24,9 @@ internal class StellarQueryClient : IQueryClient
     private readonly StellarCluster _stellarCluster;
     private readonly QueryService.QueryServiceClient _queryClient;
     private readonly ITypeSerializer _typeSerializer;
-    private readonly IRetryOrchestrator _retryHandler;
+    private readonly StellarRetryHandler _retryHandler;
 
-    internal StellarQueryClient(StellarCluster stellarCluster, QueryService.QueryServiceClient queryClient, ITypeSerializer typeSerializer, IRetryOrchestrator  retryHandler)
+    internal StellarQueryClient(StellarCluster stellarCluster, QueryService.QueryServiceClient queryClient, ITypeSerializer typeSerializer, StellarRetryHandler retryHandler)
     {
         _stellarCluster = stellarCluster;
         _queryClient = queryClient;
@@ -35,11 +36,40 @@ internal class StellarQueryClient : IQueryClient
 
     public DateTime? LastActivity { get; }
 
-    public Task<IQueryResult<T>> QueryAsync<T>(string statement, QueryOptions? options)
+    public async Task<IQueryResult<T>> QueryAsync<T>(string statement, QueryOptions? options, IRequest? request = null)
     {
         var opts = options?.AsReadOnly() ?? QueryOptions.DefaultReadOnly;
 
-        var request = new QueryRequest
+        // RFC 77: the query span ends only when the response stream closes, so that the gRPC
+        // span never outlives it. The result ends it; this method ends it only on failure.
+        // Classic mode ends the span when this method returns.
+        var childSpan = _stellarCluster.RequestTracer.RequestSpan(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.N1QLQuery, opts.RequestSpan);
+        try
+        {
+            var result = await ExecuteAsync<T>(statement, opts, childSpan).ConfigureAwait(false);
+            result.EndSpanWhenStreamCloses(childSpan);
+            return result;
+        }
+        catch
+        {
+            childSpan.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<StellarQueryResult<T>> ExecuteAsync<T>(string statement, QueryOptions.ReadOnlyRecord opts, IRequestSpan childSpan)
+    {
+        if (childSpan.CanWrite)
+        {
+            childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.System.Key, Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.System.Value);
+            childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.Service, Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.N1QLQuery);
+            childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.Operation, Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.N1QLQuery);
+            childSpan.WithStatement(statement, opts.HasParameters);
+            if (opts.BucketName != null) childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.BucketName, opts.BucketName);
+            if (opts.ScopeName != null) childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.ScopeName, opts.ScopeName);
+        }
+
+        var protoRequest = new QueryRequest
         {
             Statement = statement,
             ReadOnly = opts.ReadOnly ?? false,
@@ -51,9 +81,9 @@ internal class StellarQueryClient : IQueryClient
 
         // because of the way the GRPC library handles Optional, we have to use if statements rather than the '??=' operator
         // setting the non-nullable SomeProperty sets the associated HasSomeProperty bool.
-        if (opts.BucketName != null) request.BucketName = opts.BucketName;
-        if (opts.ScopeName != null) request.ScopeName = opts.ScopeName;
-        if (opts.CurrentContextId != null) request.ClientContextId = opts.CurrentContextId;
+        if (opts.BucketName != null) protoRequest.BucketName = opts.BucketName;
+        if (opts.ScopeName != null) protoRequest.ScopeName = opts.ScopeName;
+        if (opts.CurrentContextId != null) protoRequest.ClientContextId = opts.CurrentContextId;
 
         var tuningOptions = new QueryRequest.Types.TuningOptions();
         if (opts.MaxServerParallelism.HasValue)
@@ -69,7 +99,7 @@ internal class StellarQueryClient : IQueryClient
         if (opts.Parameters.Values.Any()){
             foreach (var (key, value) in opts.Parameters)
             {
-                request.NamedParameters[key] =
+                protoRequest.NamedParameters[key] =
                     ByteString.CopyFrom(_typeSerializer.Serialize(value));
             }
         }
@@ -77,30 +107,39 @@ internal class StellarQueryClient : IQueryClient
         {
             foreach (var arg in opts.Arguments)
             {
-                request.PositionalParameters.Add(
+                protoRequest.PositionalParameters.Add(
                     ByteString.CopyFrom(_typeSerializer.Serialize(arg)));
             }
         }
 
-        request.TuningOptions = tuningOptions;
-        request.ProfileMode = opts.Profile.ToProto();
+        protoRequest.TuningOptions = tuningOptions;
+        protoRequest.ProfileMode = opts.Profile.ToProto();
 
-        async Task<IQueryResult<T>> GrpcCall()
+        var stellarRequest = new StellarRequest
         {
-            var callOptions = _stellarCluster.GrpcCallOptions(opts!.TimeOut, opts.Token);
-            var asyncResponse = _queryClient.Query(request, callOptions);
-            var streamingResult = new StellarQueryResult<T>(asyncResponse, _typeSerializer);
+            // A read-only query is safe to retry and unambiguous on timeout; a mutating one is neither.
+            Idempotent = opts.ReadOnly ?? false,
+            Token = opts.Token,
+            Timeout = opts.TimeOut ?? _stellarCluster.ClusterOptions.QueryTimeout
+        };
+        stellarRequest.SetMetrics(
+            Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.N1QLQuery,
+            Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.N1QLQuery,
+            childSpan,
+            opts.BucketName,
+            opts.ScopeName);
+
+        async Task<StellarQueryResult<T>> GrpcCall()
+        {
+            var callOptions = _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token);
+            var asyncResponse = _queryClient.Query(protoRequest, callOptions);
+            var streamingResult = new StellarQueryResult<T>(asyncResponse, _typeSerializer,
+                e => _retryHandler.MapMidStreamException(e, stellarRequest));
             await streamingResult.InitializeAsync(opts.Token).ConfigureAwait(false);
             return streamingResult;
         }
 
-        var stellarRequest = new StellarRequest
-        {
-            Idempotent = true,
-            Token = opts.Token
-        };
-
-        return _retryHandler.RetryAsync(GrpcCall, stellarRequest);
+        return await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
     }
 
     public void UpdateClusterCapabilities(ClusterCapabilities clusterCapabilities)

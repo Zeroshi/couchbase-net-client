@@ -1,11 +1,21 @@
+#nullable enable
 using System;
 using System.Threading;
 using Couchbase.Analytics;
+using Couchbase.Core.Diagnostics.Tracing;
 
 namespace Couchbase.Management.Analytics
 {
     public class GetPendingAnalyticsMutationsOptions
     {
+        internal IRequestSpan? RequestSpanValue { get; set; }
+
+        public GetPendingAnalyticsMutationsOptions RequestSpan(IRequestSpan span)
+        {
+            RequestSpanValue = span;
+            return this;
+        }
+
         internal CancellationToken TokenValue { get; set; }
 
         public GetPendingAnalyticsMutationsOptions CancellationToken(CancellationToken token)
@@ -14,7 +24,7 @@ namespace Couchbase.Management.Analytics
             return this;
         }
 
-        internal TimeSpan TimeoutValue { get; set; }
+        internal TimeSpan? TimeoutValue { get; set; }
 
         public GetPendingAnalyticsMutationsOptions Timeout(TimeSpan timeout)
         {
@@ -22,11 +32,12 @@ namespace Couchbase.Management.Analytics
             return this;
         }
 
-        internal AnalyticsOptions CreateAnalyticsOptions()
+        /// <param name="defaultTimeout">The timeout to use if none is set, or if it is zero.</param>
+        internal AnalyticsOptions CreateAnalyticsOptions(TimeSpan defaultTimeout)
         {
             return new AnalyticsOptions()
                 .CancellationToken(TokenValue)
-                .Timeout(TimeoutValue);
+                .Timeout(TimeoutValue is { } timeout && timeout != TimeSpan.Zero ? timeout : defaultTimeout);
         }
     }
 }

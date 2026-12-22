@@ -51,6 +51,8 @@ namespace Couchbase.Core.Diagnostics.Tracing
 
             /// <summary>
             ///     This attribute is a standard OpenTelemetry attribute and should be placed on N1QL and analytics operations.
+            ///     Per RFC 67, its stable name (db.query.text) is set only when positional or named parameters
+            ///     are in use, because the statement can contain sensitive data. See WithStatement.
             /// </summary>
             public const string Statement = "db.statement";
 
@@ -69,6 +71,11 @@ namespace Couchbase.Core.Diagnostics.Tracing
             /// The outcome of the operation.
             /// </summary>
             public const string Outcome = "outcome";
+
+            /// <summary>
+            /// The number of retry attempts for the operation.
+            /// </summary>
+            public const string Retries = "db.couchbase.retries";
         }
 
         /// <summary>
@@ -81,8 +88,21 @@ namespace Couchbase.Core.Diagnostics.Tracing
             public const string N1QLQuery = "query";
             public const string AnalyticsQuery = "analytics";
             public const string SearchQuery = "search";
+            [InterfaceStability(Level.Volatile)]
+            public const string ConversationalQuery = "conversational_query";
+            [InterfaceStability(Level.Volatile)]
+            public const string ConversationalQueryBeginChat = "conversational_query_begin_chat";
+            [InterfaceStability(Level.Volatile)]
+            public const string ConversationalQueryAsk = "conversational_query_ask";
+            [InterfaceStability(Level.Volatile)]
+            public const string ConversationalQueryPause = "conversational_query_pause";
+            [InterfaceStability(Level.Volatile)]
+            public const string ConversationalQueryResume = "conversational_query_resume";
+            [InterfaceStability(Level.Volatile)]
+            public const string ConversationalQueryEnd = "conversational_query_end";
             public const string Eventing = "eventing";
             public const string Transaction = "transaction";
+            public const string Management = "management";
 
             public static class Kv
             {
@@ -111,6 +131,14 @@ namespace Couchbase.Core.Diagnostics.Tracing
                 public const string GetAllReplicas = "get_all_replicas";
                 public const string GetAnyReplica = "get_any_replica";
                 public const string Ping = "ping";
+
+                // KV range scan (RFC 73): one range_scan span per scan, one range_scan_partition span per
+                // partition, and one span per create, continue and cancel request in that partition.
+                public const string RangeScan = "range_scan";
+                public const string RangeScanPartition = "range_scan_partition";
+                public const string RangeScanCreate = "range_scan_create";
+                public const string RangeScanContinue = "range_scan_continue";
+                public const string RangeScanCancel = "range_scan_cancel";
             }
 
             internal static class Internal
@@ -118,7 +146,7 @@ namespace Couchbase.Core.Diagnostics.Tracing
                 public const string Hello = "hello";
                 public const string GetManifest = "get_manifest";
                 public const string GetClusterMap = "get_cluster_map";
-                public const string GetCid = "get_cid";
+                public const string GetCollectionId = "get_collection_id";
                 public const string GetErrorMap = "get_error_map";
                 public const string SelectBucket = "select_bucket";
                 public const string Prepare = "prepare";
@@ -127,6 +155,7 @@ namespace Couchbase.Core.Diagnostics.Tracing
                 public const string AuthenticatePlain = "authn_plain";
                 public const string SaslStart = "sasl_start";
                 public const string SaslStep = "sasl_step";
+                public const string SaslListMechs = "sasl_list_mechs";
             }
         }
 
@@ -162,6 +191,11 @@ namespace Couchbase.Core.Diagnostics.Tracing
                 public const string GetPendingMutations = "manager_analytics_get_pending_mutations";
                 public const string GetAllIndexes = " manager_analytics_get_all_indexes";
                 public const string GetAllDataverses = " manager_analytics_get_all_dataverses";
+                public const string CreateLink = "manager_analytics_create_link";
+                public const string ReplaceLink = "manager_analytics_replace_link";
+                public const string DropLink = "manager_analytics_drop_link";
+                public const string GetLinks = "manager_analytics_get_links";
+
             }
 
             public static class Query
@@ -173,6 +207,14 @@ namespace Couchbase.Core.Diagnostics.Tracing
                 public const string DropPrimaryIndex = "manager_query_drop_primary_index";
                 public const string GetAllIndexes = "manager_query_get_all_indexes";
                 public const string WatchIndexes = "manager_query_watch_indexes";
+                public const string BuildDeferredQueryIndex = BuildDeferredIndexes;
+                public const string CreateQueryIndex = CreateIndex;
+                public const string CreatePrimaryQueryIndex = CreatePrimaryIndex;
+                public const string DropQueryIndex = DropIndex;
+                public const string DropPrimaryQueryIndex = DropPrimaryIndex;
+                public const string GetAllQueryIndexes = GetAllIndexes;
+                public const string WatchQueryIndex = WatchIndexes;
+
             }
 
             public static class Bucket
@@ -192,6 +234,8 @@ namespace Couchbase.Core.Diagnostics.Tracing
                 public const string DropCollection = "manager_collections_drop_collection";
                 public const string DropScope = "manager_collections_drop_scope";
                 public const string GetAllScopes = "manager_collections_get_all_scopes";
+                public const string UpdateCollection = "manager_collections_update_collection";
+
             }
 
             public static class Search
@@ -212,6 +256,7 @@ namespace Couchbase.Core.Diagnostics.Tracing
 
             public static class Users
             {
+                public const string ChangePassword = "manager_users_change_password";
                 public const string DropGroup = "manager_users_drop_group";
                 public const string DropUser = "manager_users_drop_user";
                 public const string GetAllGroups = "manager_users_get_all_groups";

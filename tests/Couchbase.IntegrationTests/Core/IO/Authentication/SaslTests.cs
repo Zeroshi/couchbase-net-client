@@ -1,8 +1,8 @@
+using System;
 using System.Linq;
 using System.Threading.Tasks;
-using Couchbase.Core.DI;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Tracing;
-using Couchbase.Core.Diagnostics.Tracing.OrphanResponseReporting;
 using Couchbase.Core.IO.Authentication;
 using Couchbase.Core.IO.Compression;
 using Couchbase.Core.IO.Connections;
@@ -10,7 +10,7 @@ using Couchbase.Core.IO.Operations;
 using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
-using Couchbase.IntegrationTests.Fixtures;
+using Couchbase.Test.Common.Fixtures;
 using Couchbase.Utils;
 using DnsClient;
 using Microsoft.Extensions.Logging;
@@ -40,21 +40,31 @@ namespace Couchbase.IntegrationTests.Core.IO.Authentication
             var factory = new ConnectionFactory(options, ipEndPointService,
                 new Mock<ILogger<MultiplexingConnection>>().Object,
                 new Mock<ILogger<SslConnection>>().Object,
-                new Mock<IRedactor>().Object);
+                new Redactor(RedactionLevel.None),
+                new Mock<CertificateValidationCallbackFactory>().Object,
+                TimeProvider.System,
+                new Couchbase.Core.SdkInstanceId());
 
             var endPoint = options.ConnectionStringValue.GetBootstrapEndpoints().First();
 
             var connection = await factory
-                .CreateAndConnectAsync(endPoint)
-                .ConfigureAwait(false);
+                .CreateAndConnectAsync(endPoint, null)
+                ;
 
-            var sha1Mechanism = new ScramShaMechanism(MechanismType.ScramSha1, options.Password,
+            // config.json binds its username/password straight onto these two properties, and
+            // nothing in the file supplies an Authenticator, so reading one here would get null.
+            // The obsolete properties are the only place the raw credentials exist for this test.
+#pragma warning disable CS0618
+            var sha256Mechanism = new ScramShaMechanism(MechanismType.ScramSha256, options.Password,
                 options.UserName, new Mock<ILogger<ScramShaMechanism>>().Object, NoopRequestTracer.Instance,
                 new OperationConfigurator(new JsonTranscoder(), Mock.Of<IOperationCompressor>(),
                     new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
                     new BestEffortRetryStrategy()));
 
-            await sha1Mechanism.AuthenticateAsync(connection).ConfigureAwait(false);
+
+#pragma warning restore CS0618
+
+            await sha256Mechanism.AuthenticateAsync(connection);
         }
     }
 }

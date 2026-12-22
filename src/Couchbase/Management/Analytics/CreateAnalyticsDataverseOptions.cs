@@ -1,11 +1,21 @@
+#nullable enable
 using System;
 using System.Threading;
 using Couchbase.Analytics;
+using Couchbase.Core.Diagnostics.Tracing;
 
 namespace Couchbase.Management.Analytics
 {
     public class CreateAnalyticsDataverseOptions
     {
+        internal IRequestSpan? RequestSpanValue { get; set; }
+
+        public CreateAnalyticsDataverseOptions RequestSpan(IRequestSpan span)
+        {
+            RequestSpanValue = span;
+            return this;
+        }
+
         internal bool IgnoreIfExistsValue { get; set; }
 
         public CreateAnalyticsDataverseOptions IgnoreIfExists(bool ignoreIfExists)
@@ -30,17 +40,12 @@ namespace Couchbase.Management.Analytics
             return this;
         }
 
-        internal AnalyticsOptions CreateAnalyticsOptions()
+        /// <param name="defaultTimeout">The timeout to use if none is set, or if it is zero.</param>
+        internal AnalyticsOptions CreateAnalyticsOptions(TimeSpan defaultTimeout)
         {
-            var options = new AnalyticsOptions()
-                .CancellationToken(TokenValue);
-
-            if (TimeoutValue.HasValue)
-            {
-                  options.Timeout(TimeoutValue.Value);
-            }
-
-            return options;
+            return new AnalyticsOptions()
+                .CancellationToken(TokenValue)
+                .Timeout(TimeoutValue is { } timeout && timeout != TimeSpan.Zero ? timeout : defaultTimeout);
         }
     }
 }

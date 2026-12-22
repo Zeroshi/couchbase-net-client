@@ -3,7 +3,6 @@ using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.Configuration.Server.Streaming;
 using Couchbase.Core.DI;
@@ -17,6 +16,8 @@ using Couchbase.Utils;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
+
+#pragma warning disable CS0618 // Type or member is obsolete
 
 namespace Couchbase.UnitTests
 {
@@ -37,8 +38,8 @@ namespace Couchbase.UnitTests
 
             await Assert.ThrowsAsync<NotSupportedException>(async () =>
             {
-                await bucket.ViewQueryAsync<dynamic, dynamic>("designDoc", "viewName").ConfigureAwait(false);
-            }).ConfigureAwait(false);
+                await bucket.ViewQueryAsync<dynamic, dynamic>("designDoc", "viewName");
+            });
         }
 
         [Fact]
@@ -46,7 +47,9 @@ namespace Couchbase.UnitTests
         {
             var bucket = CreateMemcachedBucket();
 
+#pragma warning disable xUnit2021
             Assert.ThrowsAsync<NotSupportedException>(async () => await bucket.ScopeAsync("xxxxx"));
+#pragma warning restore xUnit2021
         }
 
         [Fact(Skip = "Will be enabled in later commit.")]
@@ -58,7 +61,6 @@ namespace Couchbase.UnitTests
 
             var mockClusterNode = new Mock<IClusterNode>();
             mockClusterNode.Setup(x => x.EndPoint).Returns(new HostEndpointWithPort("127.0.0.1", 8091));
-            mockClusterNode.Setup(x => x.SelectBucketAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
 
             var mockHttpClusterMap = new Mock<HttpClusterMapBase>();
             mockHttpClusterMap.Setup(x =>
@@ -66,7 +68,7 @@ namespace Couchbase.UnitTests
                 Returns(Task.FromResult(bucketConfig));
 
             var bucket = CreateMemcachedBucket();
-            await bucket.BootstrapAsync(mockClusterNode.Object).ConfigureAwait(false);
+            await bucket.BootstrapAsync(mockClusterNode.Object);
 
             var scope = await bucket.ScopeAsync(Scope.DefaultScopeName);
             Assert.Equal(Scope.DefaultScopeName, scope.Name);
@@ -81,7 +83,6 @@ namespace Couchbase.UnitTests
 
             var mockClusterNode = new Mock<IClusterNode>();
             mockClusterNode.Setup(x => x.EndPoint).Returns(new HostEndpointWithPort("127.0.0.1", 8091));
-            mockClusterNode.Setup(x => x.SelectBucketAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
 
             var mockHttpClusterMap = new Mock<HttpClusterMapBase>();
             mockHttpClusterMap.Setup(x =>
@@ -89,7 +90,7 @@ namespace Couchbase.UnitTests
                 Returns(Task.FromResult(bucketConfig));
 
             var bucket = CreateMemcachedBucket();
-            await bucket.BootstrapAsync(mockClusterNode.Object).ConfigureAwait(false);
+            await bucket.BootstrapAsync(mockClusterNode.Object);
 
             var scope = bucket.Scope(Scope.DefaultScopeName);
             Assert.Equal(Scope.DefaultScopeName, scope.Name);
@@ -104,7 +105,6 @@ namespace Couchbase.UnitTests
 
             var mockClusterNode = new Mock<IClusterNode>();
             mockClusterNode.Setup(x => x.EndPoint).Returns(new HostEndpointWithPort("127.0.0.1", 8091));
-            mockClusterNode.Setup(x => x.SelectBucketAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
 
             var mockHttpClusterMap = new Mock<HttpClusterMapBase>();
             mockHttpClusterMap.Setup(x =>
@@ -112,7 +112,7 @@ namespace Couchbase.UnitTests
                 Returns(Task.FromResult(bucketConfig));
 
             var bucket = CreateMemcachedBucket();
-            await bucket.BootstrapAsync(mockClusterNode.Object).ConfigureAwait(false);
+            await bucket.BootstrapAsync(mockClusterNode.Object);
 
             Assert.Throws<NotSupportedException>(() => bucket.Scope("xxxx"));
         }
@@ -122,13 +122,12 @@ namespace Couchbase.UnitTests
         private static MemcachedBucket CreateMemcachedBucket()
         {
             return new MemcachedBucket("default",
-                new ClusterContext(),
+                new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")),
                 new Mock<IScopeFactory>().Object,
                 new Mock<IRetryOrchestrator>().Object,
                 new Mock<IKetamaKeyMapperFactory>().Object,
                 new Mock<ILogger<MemcachedBucket>>().Object,
-                new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object,
+                new Redactor(RedactionLevel.None),
                 NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),

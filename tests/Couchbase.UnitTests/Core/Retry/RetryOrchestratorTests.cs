@@ -8,7 +8,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Analytics;
 using Couchbase.Core;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Tracing;
@@ -36,6 +35,7 @@ using Microsoft.Extensions.Time.Testing;
 using Moq;
 using Xunit;
 using Xunit.Abstractions;
+using static Couchbase.UnitTests.Utils.HttpFixtures;
 
 namespace Couchbase.UnitTests.Core.Retry
 {
@@ -51,7 +51,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 yield return [ new GetL<dynamic> {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.VBucketBelongsToAnotherServer];
                 yield return [ new GetL<dynamic> {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.VBucketBelongsToAnotherServer];
                 yield return [ new MultiLookup<dynamic>("key", Array.Empty<LookupInSpec>()) {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.VBucketBelongsToAnotherServer];
-                yield return [ new Config {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.VBucketBelongsToAnotherServer];
+                yield return [ new BucketConfigOperation {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.VBucketBelongsToAnotherServer];
                 yield return [ new Observe {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.VBucketBelongsToAnotherServer];
                 yield return [ new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
                 yield return [ new Set<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
@@ -59,7 +59,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
                 yield return [ new MultiLookup<dynamic>("key", Array.Empty<LookupInSpec>()) { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
-                yield return [ new Config { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
+                yield return [ new BucketConfigOperation { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
                 yield return [ new Observe { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.TemporaryFailure];
                 yield return [ new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
                 yield return [ new Set<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
@@ -67,7 +67,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
                 yield return [ new MultiLookup<dynamic>("key", Array.Empty<LookupInSpec>()) { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
-                yield return [ new Config { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
+                yield return [ new BucketConfigOperation { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
                 yield return [ new Observe { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.CircuitBreakerOpen];
                 yield return [ new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
                 yield return [ new Set<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
@@ -75,7 +75,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
                 yield return [ new MultiLookup<dynamic>("key", Array.Empty<LookupInSpec>()) { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
-                yield return [ new Config { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
+                yield return [ new BucketConfigOperation { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
                 yield return [ new Observe { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.UnknownCollection];
                 yield return [ new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
                 yield return [ new Set<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
@@ -83,7 +83,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
                 yield return [ new GetL<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
                 yield return [ new MultiLookup<dynamic>("key", Array.Empty<LookupInSpec>()) { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
-                yield return [ new Config { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
+                yield return [ new BucketConfigOperation { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
                 yield return [ new Observe { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.Locked];
                 yield return [ new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.SyncWriteInProgress];
                 yield return [ new Set<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.SyncWriteInProgress];
@@ -112,7 +112,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 yield return [ new GetL<dynamic> {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.BucketNotConnected];
                 yield return [ new GetL<dynamic> {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.BucketNotConnected];
                 yield return [ new MultiLookup<dynamic>("key", Array.Empty<LookupInSpec>()) {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.BucketNotConnected];
-                yield return [ new Config {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.BucketNotConnected];
+                yield return [ new BucketConfigOperation {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.BucketNotConnected];
                 yield return [ new Observe {RetryStrategy = new BestEffortRetryStrategy()}, ResponseStatus.BucketNotConnected];
                 yield return [ new Set<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.BucketNotConnected];
                 yield return [ new Add<dynamic>("fake", "fakeKey") { RetryStrategy = new BestEffortRetryStrategy() }, ResponseStatus.BucketNotConnected];
@@ -158,16 +158,16 @@ namespace Couchbase.UnitTests.Core.Retry
         public async Task Operation_Succeeds_After_N_Retries_Using_BestEffort_When_TemporaryFailure(
             object operation, ResponseStatus status)
         {
-            await AssertRetryThenSuccessAsync((OperationBase)operation, status).ConfigureAwait(false);
+            await AssertRetryThenSuccessAsync((OperationBase)operation, status);
         }
 
         private async Task AssertRetryThenSuccessAsync(OperationBase op, ResponseStatus status)
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
 
-            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
-                retryOrchestrator, new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object, NoopRequestTracer.Instance, new Mock<IOperationConfigurator>().Object,
+            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
+                NoopRequestTracer.Instance, new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(), new BucketConfig());
 
             bucketMock
@@ -175,7 +175,7 @@ namespace Couchbase.UnitTests.Core.Retry
                 .Callback((IOperation op1, CancellationTokenPair ct) =>
                 {
                     if (op1.Completed.IsCompleted && status != ResponseStatus.CircuitBreakerOpen)
-                        Assert.True(false, "operation result should be reset before retry");
+                        Assert.Fail("operation result should be reset before retry");
 
                     // complete the operation if circuit breaker is not open
                     if (op1.Attempts != 0)
@@ -194,12 +194,12 @@ namespace Couchbase.UnitTests.Core.Retry
             {
                 try
                 {
-                   await retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair).ConfigureAwait(false);
+                   await retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair);
                 }
                 catch (Exception ex)
                 {
                     var msg = ex.Message;
-                    Assert.True(false, $"Expected operation to succeed after retry: {ex.Message}");
+                    Assert.Fail($"Expected operation to succeed after retry: {ex.Message}");
                 }
             }
             Assert.True(op.Attempts > 0);
@@ -210,7 +210,7 @@ namespace Couchbase.UnitTests.Core.Retry
         public async Task Operation_Throws_Timeout_After_N_Retries_Using_BestEffort_When_NotMyVBucket(
             object operation, Exception exception)
         {
-            await AssertRetryAsync<UnambiguousTimeoutException>((IOperation)operation, exception).ConfigureAwait(false);
+            await AssertRetryAsync<UnambiguousTimeoutException>((IOperation)operation, exception);
         }
 
         [Fact]
@@ -224,24 +224,70 @@ namespace Couchbase.UnitTests.Core.Retry
             var exception = new OperationCanceledException();
 
             await AssertRetryAsync<UnambiguousTimeoutException>(operation, exception, minAttempts: 0)
-                .ConfigureAwait(false);
+                ;
         }
 
-        [Fact(Skip = "inconsistent results in jenkins")]
-        public async Task Operation_Throws_OperationCanceledException_After_External_Cancellation()
+        // The KV streams depend on this: an external cancel must throw OperationCanceledException, not a
+        // CouchbaseException, which the streams leave out of their results. The send stays pending until
+        // the test cancels, and the internal timeout runs on a fake clock, so no timer decides the result.
+        [Fact]
+        public async Task Operation_Throws_OperationCanceledException_When_Externally_Cancelled_During_Send()
         {
-            var operation = new Get<dynamic>
-            {
-                RetryStrategy = new BestEffortRetryStrategy()
-            };
+            var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
+            var op = new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() };
+            var sent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var exception = new NotMyVBucketException();
+            var bucketMock = CreateBucketMock(retryOrchestrator);
+            bucketMock.Setup(x => x.SendAsync(op, It.IsAny<CancellationTokenPair>()))
+                .Returns((IOperation _, CancellationTokenPair pair) =>
+                {
+                    var response = new TaskCompletionSource<ResponseStatus>();
+                    pair.Register(() => response.TrySetCanceled(pair.CanceledToken));
+                    sent.TrySetResult(true);
+                    return response.Task;
+                });
 
-            using var cts = new CancellationTokenSource(5000);
+            using var cts = new CancellationTokenSource();
+            using var tokenPair = CancellationTokenPairSource.FromTimeout(timeProvider, TimeSpan.FromSeconds(10), cts.Token);
 
-            await AssertRetryAsync<OperationCanceledException>(operation, exception, minAttempts: 0,
-                externalCancellationToken: cts.Token).ConfigureAwait(false);
+            var retry = retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair);
+            await sent.Task;
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry);
         }
+
+        [Fact]
+        public async Task Operation_Throws_OperationCanceledException_When_Externally_Cancelled_Before_A_Retry()
+        {
+            var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
+            var op = new Get<dynamic> { RetryStrategy = new BestEffortRetryStrategy() };
+            using var cts = new CancellationTokenSource();
+
+            // The first send asks for a retry, and the caller cancels before the retry is sent.
+            var bucketMock = CreateBucketMock(retryOrchestrator);
+            bucketMock.Setup(x => x.SendAsync(op, It.IsAny<CancellationTokenPair>()))
+                .Returns(() =>
+                {
+                    cts.Cancel();
+                    return Task.FromResult(ResponseStatus.TemporaryFailure);
+                });
+
+            using var tokenPair = CancellationTokenPairSource.FromTimeout(timeProvider, TimeSpan.FromSeconds(10), cts.Token);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair));
+            bucketMock.Verify(x => x.SendAsync(op, It.IsAny<CancellationTokenPair>()), Times.Once);
+        }
+
+        private static Mock<BucketBase> CreateBucketMock(IRetryOrchestrator retryOrchestrator) =>
+            new("fake", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")),
+                new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
+                NoopRequestTracer.Instance,
+                new Mock<IOperationConfigurator>().Object,
+                new BestEffortRetryStrategy(),
+                new BucketConfig());
 
         [Fact]
         public async Task Operation_Throws_UnambiguousTimeout_After_Timeout_When_Mutation_Op_Not_Sent()
@@ -254,7 +300,7 @@ namespace Couchbase.UnitTests.Core.Retry
 
             var exception = new OperationCanceledException();
 
-            await AssertRetryAsync<UnambiguousTimeoutException>(operation, exception, minAttempts: 0).ConfigureAwait(false);
+            await AssertRetryAsync<UnambiguousTimeoutException>(operation, exception, minAttempts: 0);
         }
 
         [Fact]
@@ -268,7 +314,7 @@ namespace Couchbase.UnitTests.Core.Retry
 
             var exception = new OperationCanceledException();
 
-            await AssertRetryAsync<AmbiguousTimeoutException>(operation, exception, minAttempts: 0).ConfigureAwait(false);
+            await AssertRetryAsync<AmbiguousTimeoutException>(operation, exception, minAttempts: 0);
         }
 
         private async Task AssertRetryAsync<TExpected>(IOperation op, Exception exp, int minAttempts = 2,
@@ -277,9 +323,9 @@ namespace Couchbase.UnitTests.Core.Retry
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
 
-            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
-                retryOrchestrator, new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object, NoopRequestTracer.Instance,
+            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
+                NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
                 new BucketConfig());
@@ -289,7 +335,7 @@ namespace Couchbase.UnitTests.Core.Retry
             using var tokenPair = CancellationTokenPairSource.FromTimeout(timeProvider, TimeSpan.FromMilliseconds(10000), externalCancellationToken);
             try
             {
-                await retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair).ConfigureAwait(false);
+                await retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair);
             }
             catch (Exception e)
             {
@@ -305,9 +351,9 @@ namespace Couchbase.UnitTests.Core.Retry
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
 
             var op = new Get<dynamic> {RetryStrategy = new BestEffortRetryStrategy()};
-            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
-                retryOrchestrator, new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object, NoopRequestTracer.Instance,
+            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
+                NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
                 new BucketConfig());
@@ -317,7 +363,7 @@ namespace Couchbase.UnitTests.Core.Retry
 
             using var tokenPair = CancellationTokenPairSource.FromTimeout(timeProvider, TimeSpan.FromMilliseconds(2500));
 
-            await retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair).ConfigureAwait(false);
+            await retryOrchestrator.RetryAsync(bucketMock.Object, op, tokenPair.TokenPair);
 
             Assert.Equal(0u, op.Attempts);
         }
@@ -344,9 +390,9 @@ namespace Couchbase.UnitTests.Core.Retry
                 LastErrorCode = errorCode
             };
 
-            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
-                retryOrchestrator, new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object, NoopRequestTracer.Instance,
+            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
+                NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
                 new BucketConfig());
@@ -369,9 +415,9 @@ namespace Couchbase.UnitTests.Core.Retry
 
             var op = new Mock<OperationBase>();
 
-            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
-                retryOrchestrator, new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object, NoopRequestTracer.Instance,
+            var bucketMock = new Mock<BucketBase>("fake", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
+                NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
                 new BucketConfig());
@@ -400,9 +446,8 @@ namespace Couchbase.UnitTests.Core.Retry
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
 
-            var bucketMock = new Mock<BucketBase>("name", new ClusterContext(), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
-                retryOrchestrator, new Mock<ILogger>().Object, new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object,
+            var bucketMock = new Mock<BucketBase>("name", new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")), new Mock<Couchbase.Core.DI.IScopeFactory>().Object,
+                retryOrchestrator, new Mock<ILogger>().Object, new Redactor(RedactionLevel.None),
                 NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
@@ -416,7 +461,7 @@ namespace Couchbase.UnitTests.Core.Retry
 
             try
             {
-                await bucketMock.Object.RetryAsync(op, tokenPair.TokenPair).ConfigureAwait(false);
+                await bucketMock.Object.RetryAsync(op, tokenPair.TokenPair);
             }
             catch (Exception e)
             {
@@ -446,12 +491,9 @@ namespace Couchbase.UnitTests.Core.Retry
         public async Task Test_Search(string file, HttpStatusCode httpStatusCode, Type errorType)
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
+            var buffer = Fixture(@"Documents\Search\" + file);
 
-            using var response = ResourceHelper.ReadResourceAsStream(@"Documents\Search\" + file);
-            var buffer = new byte[response.Length];
-            response.Read(buffer, 0, buffer.Length);
-
-            var responses = GetResponses(20, buffer, httpStatusCode);
+            var responses = Responses(buffer, httpStatusCode);
             var client = MockedHttpClients.SearchClient(responses);
 
             var searchRequest = new FtsSearchRequest
@@ -482,28 +524,27 @@ namespace Couchbase.UnitTests.Core.Retry
         public async Task Test_Views(string file, HttpStatusCode httpStatusCode, Type errorType)
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
+            var buffer = Fixture(@"Documents\Views\" + file);
 
-            using (var response = ResourceHelper.ReadResourceAsStream(@"Documents\Views\" + file))
+            var responses = Responses(buffer, httpStatusCode);
+            var client = MockedHttpClients.ViewClient(responses);
+
+#pragma warning disable CS0618 // Type or member is obsolete
+            var viewQuery = new ViewQuery("default", "beers", "brewery_beers")
+#pragma warning restore CS0618 // Type or member is obsolete
             {
-                var buffer = new byte[response.Length];
-                response.Read(buffer, 0, buffer.Length);
+                Timeout = TimeSpan.FromMilliseconds(1000)
+            };
 
-                var responses = GetResponses(20, buffer, httpStatusCode);
-                var client = MockedHttpClients.ViewClient(responses);
-
-                var viewQuery = new ViewQuery("default", "beers", "brewery_beers")
-                {
-                    Timeout = TimeSpan.FromMilliseconds(1000)
-                };
-
-                async Task<IViewResult<dynamic, dynamic>> Func()
-                {
-                    var client1 = client;
-                    return await client1.ExecuteAsync<dynamic, dynamic>(viewQuery);
-                }
-
-                await AssertThrowsIfExpectedAsync(errorType, () => retryOrchestrator.RetryAsync(Func, viewQuery));
+#pragma warning disable CS0618 // Type or member is obsolete
+            async Task<IViewResult<dynamic, dynamic>> Func()
+#pragma warning restore CS0618 // Type or member is obsolete
+            {
+                var client1 = client;
+                return await client1.ExecuteAsync<dynamic, dynamic>(viewQuery);
             }
+
+            await AssertThrowsIfExpectedAsync(errorType, () => retryOrchestrator.RetryAsync(Func, viewQuery));
         }
 
         [Theory]
@@ -519,29 +560,24 @@ namespace Couchbase.UnitTests.Core.Retry
         public async Task Test_Analytics(string file, HttpStatusCode httpStatusCode, Type errorType, bool readOnly)
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
+            var buffer = Fixture(@"Documents\Analytics\" + file);
 
-            using (var response = ResourceHelper.ReadResourceAsStream(@"Documents\Analytics\" + file))
+            var responses = Responses(buffer, httpStatusCode);
+            var client = MockedHttpClients.AnalyticsClient(responses);
+
+            var statement = "SELECT * FROM `bar`;";
+            var options = new AnalyticsOptions();
+            options.Timeout(TimeSpan.FromSeconds(900));
+            options.Readonly(readOnly);
+
+            async Task<IAnalyticsResult<dynamic>> Send()
             {
-                var buffer = new byte[response.Length];
-                response.Read(buffer, 0, buffer.Length);
-
-                var responses = GetResponses(20, buffer, httpStatusCode);
-                var client = MockedHttpClients.AnalyticsClient(responses);
-
-                var statement = "SELECT * FROM `bar`;";
-                var options = new AnalyticsOptions();
-                options.Timeout(TimeSpan.FromSeconds(900));
-                options.Readonly(readOnly);
-
-                async Task<IAnalyticsResult<dynamic>> Send()
-                {
-                    var client1 = client;
-                    return await client1.QueryAsync<dynamic>(statement, options);
-                }
-
-                var meter = NoopMeter.Instance;
-                await AssertThrowsIfExpectedAsync(errorType, () => retryOrchestrator.RetryAsync(Send, AnalyticsRequest.Create(statement, options)));
+                var client1 = client;
+                return await client1.QueryAsync<dynamic>(statement, options);
             }
+
+            var meter = NoopMeter.Instance;
+            await AssertThrowsIfExpectedAsync(errorType, () => retryOrchestrator.RetryAsync(Send, AnalyticsRequest.Create(statement, options)));
         }
 
         [Theory]
@@ -561,69 +597,50 @@ namespace Couchbase.UnitTests.Core.Retry
         {
             var retryOrchestrator = CreateRetryOrchestrator(out var timeProvider);
 
-            using (var response = ResourceHelper.ReadResourceAsStream(file))
+            var buffer = Fixture(file);
+
+            var responses = Responses(buffer, httpStatusCode);
+            var client = MockedHttpClients.QueryClient(responses, enableEnhancedPreparedStatements);
+
+            var queryOptions = new QueryOptions().
+                Readonly(readOnly).
+                Timeout(TimeSpan.FromSeconds(900));
+
+            var request = new QueryRequest
             {
-                var buffer = new byte[response.Length];
-                response.Read(buffer, 0, buffer.Length);
+                Options = queryOptions,
+                Statement = "SELECT * FROM `default`",
+                Timeout = TimeSpan.FromSeconds(900)
+            };
 
-                var responses = GetResponses(20, buffer, httpStatusCode);
-                var client = MockedHttpClients.QueryClient(responses, enableEnhancedPreparedStatements);
-
-                var queryOptions = new QueryOptions().
-                    Readonly(readOnly).
-                    Timeout(TimeSpan.FromSeconds(900));
-
-                var request = new QueryRequest
-                {
-                    Options = queryOptions,
-                    Statement = "SELECT * FROM `default`",
-                    Timeout = TimeSpan.FromSeconds(900)
-                };
-
-                async Task<IQueryResult<dynamic>> Func()
-                {
-                    var client1 = client;
-                    return await client1.QueryAsync<dynamic>(request.Statement, queryOptions);
-                }
-
-                var e = await AssertThrowsIfExpectedAsync(errorType, () => retryOrchestrator.RetryAsync(Func, request));
-
-                if (e != null)
-                {
-                    // Did throw exception, as expected, now validate the exception
-
-                    if (canRetry)
-                    {
-                        Assert.True(request.Attempts > 0, "Attempts: " + request.Attempts);
-                    }
-                    else
-                    {
-                        Assert.True(request.Attempts == 0, "Attempts: " + request.Attempts);
-                    }
-
-                    if (e is InvalidOperationException)
-                    {
-                        throw new Exception($"Failed after {request.Attempts} retries.");
-                    }
-
-                    Assert.Equal(errorType, e.GetType());
-                }
-            }
-        }
-
-        private Queue<Task<HttpResponseMessage>> GetResponses(int count, byte[] content, HttpStatusCode statusCode = HttpStatusCode.NotFound)
-        {
-            var responses = new Queue<Task<HttpResponseMessage>>();
-            for (var i = 0; i < count; i++)
+            async Task<IQueryResult<dynamic>> Func()
             {
-                responses.Enqueue(Task.FromResult(new HttpResponseMessage
-                {
-                    StatusCode = statusCode,
-                    Content = new ByteArrayContent(content)
-                }));
+                var client1 = client;
+                return await client1.QueryAsync<dynamic>(request.Statement, queryOptions);
             }
 
-            return responses;
+            var e = await AssertThrowsIfExpectedAsync(errorType, () => retryOrchestrator.RetryAsync(Func, request));
+
+            if (e != null)
+            {
+                // Did throw exception, as expected, now validate the exception
+
+                if (canRetry)
+                {
+                    Assert.True(request.Attempts > 0, "Attempts: " + request.Attempts);
+                }
+                else
+                {
+                    Assert.True(request.Attempts == 0, "Attempts: " + request.Attempts);
+                }
+
+                if (e is InvalidOperationException)
+                {
+                    throw new Exception($"Failed after {request.Attempts} retries.");
+                }
+
+                Assert.Equal(errorType, e.GetType());
+            }
         }
 
         private static async Task<Exception> AssertThrowsIfExpectedAsync(Type exceptionType, Func<Task> action)
@@ -659,7 +676,7 @@ namespace Couchbase.UnitTests.Core.Retry
             var mock = new Mock<RetryOrchestrator>(
                 timeProvider,
                 logger,
-                new TypedRedactor(RedactionLevel.None))
+                new Redactor(RedactionLevel.None))
             {
                 CallBase = true
             };

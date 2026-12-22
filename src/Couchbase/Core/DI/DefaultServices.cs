@@ -7,8 +7,10 @@ using Couchbase.Core.CircuitBreakers;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.Configuration.Server.Streaming;
 using Couchbase.Core.DataMapping;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
+using Couchbase.Core.IO.Authentication;
 using Couchbase.Core.IO.Compression;
 using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.HTTP;
@@ -51,8 +53,11 @@ namespace Couchbase.Core.DI
         {
             yield return (typeof(ILoggerFactory), new SingletonServiceFactory(new NullLoggerFactory()));
             yield return (typeof(ILogger<>), new SingletonGenericServiceFactory(typeof(Logger<>)));
-            yield return (typeof(IRedactor), new SingletonServiceFactory(typeof(Redactor)));
-            yield return (typeof(TypedRedactor), new SingletonServiceFactory(typeof(TypedRedactor)));
+            // One factory object under both keys, so both resolve the same singleton. Registering the
+            // same instance also lets ClusterOptions detect that IRedactor has been replaced.
+            var redactorFactory = new SingletonServiceFactory(typeof(Redactor));
+            yield return (typeof(Redactor), redactorFactory);
+            yield return (typeof(IRedactor), redactorFactory);
             yield return (typeof(IRequestTracer), new SingletonServiceFactory(NoopRequestTracer.Instance));
             yield return (typeof(TimeProvider), new SingletonServiceFactory(TimeProvider.System));
 
@@ -97,6 +102,8 @@ namespace Couchbase.Core.DI
                 // Using the lambda approach avoids rooting all constructors of JsonTranscoder by SingletonServiceFactory
                 serviceProvider => new JsonTranscoder(serviceProvider.GetRequiredService<ITypeSerializer>())));
 
+            yield return (typeof(ICertificateValidationCallbackFactory), new SingletonServiceFactory(typeof(CertificateValidationCallbackFactory)));
+
             yield return (typeof(ICouchbaseHttpClientFactory), new SingletonServiceFactory(typeof(CouchbaseHttpClientFactory)));
             yield return (typeof(IServiceUriProvider), new SingletonServiceFactory(typeof(ServiceUriProvider)));
             yield return (typeof(IConfigHandler), new SingletonServiceFactory(typeof(ConfigHandler)));
@@ -105,20 +112,28 @@ namespace Couchbase.Core.DI
             yield return (typeof(IAnalyticsClient), new SingletonServiceFactory(typeof(AnalyticsClient)));
             yield return (typeof(ISearchClient), new SingletonServiceFactory(typeof(SearchClient)));
             yield return (typeof(IQueryClient), new SingletonServiceFactory(typeof(QueryClient)));
+#pragma warning disable CS0618 // Type or member is obsolete
             yield return (typeof(IViewClient), new SingletonServiceFactory(typeof(ViewClient)));
+#pragma warning restore CS0618 // Type or member is obsolete
             yield return (typeof(IEventingFunctionService), new SingletonServiceFactory(typeof(EventingFunctionService)));
 
             yield return (typeof(IBucketManager), new SingletonServiceFactory(typeof(BucketManager)));
             yield return (typeof(ICollectionManagerFactory), new SingletonServiceFactory(typeof(CollectionManagerFactory)));
             yield return (typeof(IQueryIndexManager), new SingletonServiceFactory(typeof(QueryIndexManager)));
             yield return (typeof(ICollectionQueryIndexManagerFactory), new SingletonServiceFactory(typeof(CollectionQueryIndexManagerFactory)));
+#pragma warning disable CS0618 // Type or member is obsolete
             yield return (typeof(IViewIndexManagerFactory), new SingletonServiceFactory(typeof(ViewIndexManagerFactory)));
+#pragma warning restore CS0618 // Type or member is obsolete
             yield return (typeof(ISearchIndexManager), new SingletonServiceFactory(typeof(SearchIndexManager)));
             yield return (typeof(IUserManager), new SingletonServiceFactory(typeof(UserManager)));
             yield return (typeof(IAnalyticsIndexManager), new SingletonServiceFactory(typeof(AnalyticsIndexManager)));
             yield return (typeof(IEventingFunctionManagerFactory), new SingletonServiceFactory(typeof(EventingFunctionManagerFactory)));
 
-            yield return (typeof(ICircuitBreaker), new SingletonServiceFactory(typeof(CircuitBreaker)));
+            // Transient, not singleton: a circuit breaker tracks the health of one endpoint, so
+            // each ClusterNode needs its own. Sharing one instance pooled every node's results into
+            // a single decision, so a bad node could open the circuit for healthy nodes while their
+            // successes diluted its error rate. The configuration behind them is still shared.
+            yield return (typeof(ICircuitBreaker), new TransientServiceFactory(typeof(CircuitBreaker)));
             yield return (typeof(CircuitBreakerConfiguration), new SingletonServiceFactory(typeof(CircuitBreakerConfiguration)));
 
             yield return (typeof(ISaslMechanismFactory), new SingletonServiceFactory(typeof(SaslMechanismFactory)));
@@ -138,7 +153,7 @@ namespace Couchbase.Core.DI
                     })));
             yield return (typeof(IHttpClusterMapFactory), new SingletonServiceFactory(typeof(HttpClusterMapFactory)));
             yield return (typeof(ICollectionQueryIndexManager), new SingletonServiceFactory(typeof(CollectionQueryIndexManager)));
-            yield return (typeof(IConfigPushHandlerFactory), new SingletonServiceFactory(typeof(ConfigPushHandlerFactory)));
+            yield return (typeof(IConfigRefresherFactory), new SingletonServiceFactory(typeof(ConfigRefresherFactory)));
 
             yield return (typeof(IAppTelemetryCollector), new SingletonServiceFactory(typeof(AppTelemetryCollector)));
         }

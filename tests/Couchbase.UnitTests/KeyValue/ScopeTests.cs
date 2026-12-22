@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.DI;
 using Couchbase.Core.Diagnostics.Tracing;
@@ -36,16 +35,15 @@ namespace Couchbase.UnitTests.KeyValue
             var mockClusterContext = new Mock<ClusterContext>(
                 cluster,
                 new CancellationTokenSource(),
-                new ClusterOptions());
-            var context = new ClusterContext(cluster, new CancellationTokenSource(), new());
+                new ClusterOptions().WithPasswordAuthentication("username", "password"));
+            var context = new ClusterContext(cluster, new CancellationTokenSource(), new ClusterOptions().WithPasswordAuthentication("username", "password"));
             var bucket = new Mock<BucketBase>(
                 bucketName,
                 mockClusterContext.Object,
                 new Mock<IScopeFactory>().Object,
                 new Mock<IRetryOrchestrator>().Object,
                 new Mock<ILogger>().Object,
-                new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object,
+                new Redactor(RedactionLevel.None),
                 NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),

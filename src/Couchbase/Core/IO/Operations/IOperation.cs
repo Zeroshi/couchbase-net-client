@@ -2,11 +2,13 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Configuration.Server;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Operations.Errors;
 using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Retry;
+using Couchbase.KeyValue;
 using Couchbase.Utils;
 
 #nullable enable
@@ -71,9 +73,16 @@ namespace Couchbase.Core.IO.Operations
         short? VBucketId { get; set; }
 
         /// <summary>
-        /// Replica index for replica reads, null for all other operations.
+        /// The replica number of a replica read, meaning its position in the chain of the vBucket after the active,
+        /// 0 being the first replica. Each send finds the node from the chain of the vBucket it is mapped with.
+        /// Null for all other operations.
         /// </summary>
         short? ReplicaIdx { get; }
+
+        /// <summary>
+        /// Picks the replica on each dispatch. Null when <see cref="ReplicaIdx"/> is used or the operation is not a replica read.
+        /// </summary>
+        GetReplicaStrategy? ReplicaStrategy { get; }
 
         /// <summary>
         /// Opaque operation identifier, unique for each operation.
@@ -166,6 +175,77 @@ namespace Couchbase.Core.IO.Operations
         void HandleOperationCompleted(in SlicedMemoryOwner<byte> data);
 
         /// <summary>
+        /// Starts the timing of an attempt: clears the timestamps of any earlier attempt, and sets the clock for
+        /// <see cref="DispatchLatency"/>. The node that sends the operation calls it once for each attempt.
+        /// </summary>
+        /// <param name="dispatchClock">The clock to time the attempt with, or null to not time it. An operation
+        /// that never gets this call is not timed.</param>
+        void BeginAttempt(TimeProvider? dispatchClock);
+
+        /// <summary>
+        /// Called by the connection immediately before it writes this attempt, after any wait for capacity.
+        /// </summary>
+        void MarkDispatched();
+
+        /// <summary>
+        /// Called by the connection when it reads the first response to this attempt, before it handles the
+        /// response. Later responses of a streamed operation do not change <see cref="DispatchLatency"/>.
+        /// </summary>
+        void MarkResponseReceived();
+
+        /// <summary>
+        /// The time from the write of this attempt to the server's response, or null if the attempt got no response.
+        /// </summary>
+        TimeSpan? DispatchLatency { get; }
+
+        /// <summary>
+        /// Whether the periodic stats time this request (RFC 0087 sampling). <see cref="PhaseTiming.Unknown"/> until
+        /// <see cref="BeginRequestPhases"/>.
+        /// </summary>
+        PhaseTiming PhaseTiming { get; }
+
+        /// <summary>
+        /// Starts the request, once for all its attempts. With a recorder, the request is timed: its phases go to the
+        /// recorder when <see cref="FinishRequestPhases"/> is called. With none, it is counted but not timed.
+        /// </summary>
+        void BeginRequestPhases(TimeProvider clock, RequestPhaseRecorder? recorder);
+
+        /// <summary>Called by the node when it hands an attempt to a connection pool.</summary>
+        void MarkQueued();
+
+        /// <summary>
+        /// Called by the node when an attempt is over. It ends the phase that a send that failed leaves in progress, so
+        /// that a retry backoff does not count in it.
+        /// </summary>
+        void EndAttemptPhases();
+
+        /// <summary>The start of a wait between two attempts, such as a retry backoff, or null when the request is not
+        /// timed.</summary>
+        long? RetryWaitStarted();
+
+        /// <summary>The end of a wait that <see cref="RetryWaitStarted"/> started.</summary>
+        void RetryWaitEnded(long startedAt);
+
+        /// <summary>Records the phases of a timed request, when the request ends.</summary>
+        void FinishRequestPhases();
+
+        /// <summary>
+        /// Records the latency of a response that arrives after this attempt timed out. The node that sends the
+        /// operation sets it.
+        /// </summary>
+        IOrphanLatencyRecorder? OrphanLatencyRecorder { get; set; }
+
+        /// <summary>
+        /// Records why this attempt was canceled, if no cause is recorded yet, and returns the recorded cause.
+        /// </summary>
+        OperationCancelCause LatchCancelCause(OperationCancelCause cause);
+
+        /// <summary>
+        /// Why this attempt was canceled, or <see cref="OperationCancelCause.None"/>.
+        /// </summary>
+        OperationCancelCause CancelCause { get; }
+
+        /// <summary>
         /// Returns a block of memory containing the body of the operation response. May only be called once.
         /// Ownership of the block of memory is transferred to the caller, which is then responsible for disposing it.
         /// </summary>
@@ -173,20 +253,23 @@ namespace Couchbase.Core.IO.Operations
         SlicedMemoryOwner<byte> ExtractBody();
 
         /// <summary>
-        /// Reads <see cref="BucketConfig"/> from the response body.
+        /// Reads the <see cref="BucketConfig"/> in the body of a
+        /// <see cref="ResponseStatus.VBucketBelongsToAnotherServer"/> reply.
         /// </summary>
         /// <param name="transcoder">Transcoder to use while reading.</param>
-        /// <returns>The bucket config if the response body contains a bucket config, otherwise null.</returns>
-        /// <remarks>
-        /// This method generally relates to <see cref="ResponseStatus.VBucketBelongsToAnotherServer"/> responses.
-        /// </remarks>
-        BucketConfig? ReadConfig(ITypeTranscoder transcoder);
-
-        /// <summary>
-        /// Returns true if the previous attempt of the operation resulted in a Not My VBucket response from the server.
-        /// </summary>
-        /// <returns></returns>
-        bool WasNmvb();
+        /// <param name="originHost">The host of the node that sent the reply.</param>
+        /// <param name="selector">The network selector of the cluster.</param>
+        /// <param name="receiptLog">The config log of the cluster.</param>
+        /// <param name="source">The node that sent the reply.</param>
+        /// <param name="knownVersion">The version of the config that the bucket of the op applied. A body of that
+        /// bucket that is not newer is dropped before the full parse. Null to always parse the body.</param>
+        /// <param name="droppedVersion">The version in the body when the body is dropped, else null.</param>
+        /// <returns>The bucket config, or null when the reply has another status or an empty body, when the body is
+        /// dropped, or when the config is ignored as no node has an address on the picked network.</returns>
+        /// <exception cref="Exception">The body is not a config the SDK can read.</exception>
+        BucketConfig? ReadConfig(ITypeTranscoder transcoder, string originHost, NetworkSelector selector,
+            ConfigReceiptLog receiptLog, ConfigSource source, ConfigVersion? knownVersion,
+            out ConfigVersion? droppedVersion);
 
         long? LastServerDuration { get; }
 
@@ -207,6 +290,12 @@ namespace Couchbase.Core.IO.Operations
         /// The version of the cluster map config used for each send.
         /// </summary>
         ConfigVersion? ConfigVersion { get; set; }
+
+        /// <summary>
+        /// The config version of the last send that the server refused with not-my-vbucket.
+        /// <see cref="Reset"/> keeps it, as the next send reads it to choose the forward map.
+        /// </summary>
+        ConfigVersion? NotMyVBucketConfigVersion { get; set; }
     }
 }
 

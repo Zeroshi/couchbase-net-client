@@ -24,11 +24,11 @@ namespace Couchbase.UnitTests.Analytics
             using var stream = ResourceHelper.ReadResourceAsStream(@"Documents\Analytics\good-request.json");
 
             using var queryResult = new StreamingAnalyticsResult<dynamic>(stream, new DefaultSerializer());
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
             // Act
 
-            var result = await queryResult.ToListAsync().ConfigureAwait(false);
+            var result = await queryResult.ToListAsync();
 
             // Assert
 
@@ -37,22 +37,18 @@ namespace Couchbase.UnitTests.Analytics
         }
 
         [Fact]
-        public async Task GetAsyncEnumerator_NoResults_Empty()
+        public async Task GetAsyncEnumerator_ErrorsWithoutResults_Throws()
         {
             // Arrange
 
             using var stream = ResourceHelper.ReadResourceAsStream(@"Documents\Query\query-n1ql-error-response-400.json");
 
             using var queryResult = new StreamingAnalyticsResult<dynamic>(stream, new DefaultSerializer());
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
-            // Act
+            // Act/Assert (RFC 0058)
 
-            var result = await queryResult.ToListAsync().ConfigureAwait(false);
-
-            // Assert
-
-            Assert.Empty(result);
+            await Assert.ThrowsAnyAsync<CouchbaseException>(() => queryResult.ToListAsync().AsTask());
         }
 
         [Fact]
@@ -66,7 +62,7 @@ namespace Couchbase.UnitTests.Analytics
 
             // Act/Assert
 
-            await Assert.ThrowsAsync<InvalidOperationException>(() => queryResult.ToListAsync().AsTask()).ConfigureAwait(false);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => queryResult.ToListAsync().AsTask());
         }
 
         [Theory]
@@ -79,12 +75,13 @@ namespace Couchbase.UnitTests.Analytics
             using var stream = ResourceHelper.ReadResourceAsStream(filename);
 
             using var queryResult = new StreamingAnalyticsResult<dynamic>(stream, new DefaultSerializer());
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
             // Act/Assert
 
-            await queryResult.ToListAsync().ConfigureAwait(false);
-            await Assert.ThrowsAsync<StreamAlreadyReadException>(() => queryResult.ToListAsync().AsTask()).ConfigureAwait(false);
+            // The first read throws when the response has errors.
+            await Record.ExceptionAsync(() => queryResult.ToListAsync().AsTask());
+            await Assert.ThrowsAsync<StreamAlreadyReadException>(() => queryResult.ToListAsync().AsTask());
         }
 
         [Theory]
@@ -97,11 +94,11 @@ namespace Couchbase.UnitTests.Analytics
             using var stream = ResourceHelper.ReadResourceAsStream(filename);
 
             using var queryResult = new StreamingAnalyticsResult<dynamic>(stream, new DefaultSerializer());
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
             // Act
 
-            await queryResult.ToListAsync().ConfigureAwait(false);
+            await Assert.ThrowsAnyAsync<CouchbaseException>(() => queryResult.ToListAsync().AsTask());
             var result = queryResult.MetaData.Status;
 
             // Assert
@@ -118,11 +115,11 @@ namespace Couchbase.UnitTests.Analytics
             using var stream = ResourceHelper.ReadResourceAsStream(@"Documents\Analytics\good-request.json");
 
             using var queryResult = new StreamingAnalyticsResult<dynamic>(stream, new DefaultSerializer());
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
             // Act
 
-            await queryResult.ToListAsync().ConfigureAwait(false);
+            await queryResult.ToListAsync();
 
             // Assert
 
@@ -145,7 +142,7 @@ namespace Couchbase.UnitTests.Analytics
 
             // Act
 
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
             // Assert
 
@@ -164,7 +161,7 @@ namespace Couchbase.UnitTests.Analytics
 
             // Act
 
-            await queryResult.InitializeAsync().ConfigureAwait(false);
+            await queryResult.InitializeAsync();
 
             // Assert
 

@@ -13,6 +13,7 @@ using Couchbase.Core.IO.Operations;
 using Couchbase.Core.IO.Operations.Errors;
 using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Retry;
+using Couchbase.KeyValue;
 using Couchbase.Utils;
 
 namespace Couchbase.UnitTests.Utils
@@ -33,6 +34,50 @@ namespace Couchbase.UnitTests.Utils
             var status = (ResponseStatus) ByteConverter.ToInt16(data.Memory.Span.Slice(HeaderOffsets.Status));
             _tcs.TrySetResult(status);
         }
+
+        public void BeginAttempt(TimeProvider dispatchClock)
+        {
+        }
+
+        public Couchbase.Core.Diagnostics.PeriodicStats.PhaseTiming PhaseTiming => default;
+
+        public void BeginRequestPhases(TimeProvider clock, Couchbase.Core.Diagnostics.PeriodicStats.RequestPhaseRecorder recorder)
+        {
+        }
+
+        public void MarkQueued()
+        {
+        }
+
+        public void EndAttemptPhases()
+        {
+        }
+
+        public long? RetryWaitStarted() => null;
+
+        public void RetryWaitEnded(long startedAt)
+        {
+        }
+
+        public void FinishRequestPhases()
+        {
+        }
+
+        public void MarkDispatched()
+        {
+        }
+
+        public void MarkResponseReceived()
+        {
+        }
+
+        public TimeSpan? DispatchLatency => null;
+
+        public IOrphanLatencyRecorder OrphanLatencyRecorder { get; set; }
+
+        public OperationCancelCause LatchCancelCause(OperationCancelCause cause) => cause;
+
+        public OperationCancelCause CancelCause => OperationCancelCause.None;
 
         public bool TrySetCanceled(CancellationToken cancellationToken = default)
         {
@@ -73,6 +118,7 @@ namespace Couchbase.UnitTests.Utils
         public uint Opaque { get; }
         public ulong Cas { get; set; }
         public short? ReplicaIdx { get; set; }
+        public GetReplicaStrategy ReplicaStrategy { get; set; }
         public uint? Cid { get; set; }
         public short? VBucketId { get; set; }
         public bool RequiresVBucketId { get; } = true;
@@ -94,12 +140,9 @@ namespace Couchbase.UnitTests.Utils
             return Task.CompletedTask;
         }
 
-        public BucketConfig ReadConfig(ITypeTranscoder transcoder)
-        {
-            throw new NotImplementedException();
-        }
-
-        public bool WasNmvb()
+        public BucketConfig ReadConfig(ITypeTranscoder transcoder, string originHost, NetworkSelector selector,
+            ConfigReceiptLog receiptLog, ConfigSource source, ConfigVersion? knownVersion,
+            out ConfigVersion? droppedVersion)
         {
             throw new NotImplementedException();
         }
@@ -151,6 +194,8 @@ namespace Couchbase.UnitTests.Utils
         }
 
         public ConfigVersion? ConfigVersion { get; set; }
+
+        public ConfigVersion? NotMyVBucketConfigVersion { get; set; }
 
         public string LastErrorMessage { get; set; }
         public bool PreferReturns { get; }

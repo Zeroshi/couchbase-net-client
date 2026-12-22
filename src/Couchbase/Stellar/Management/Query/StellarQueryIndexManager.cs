@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Retry;
 using Couchbase.Protostellar.Admin.Query.V1;
 using Couchbase.Management.Query;
@@ -19,9 +20,14 @@ internal class StellarQueryIndexManager : IQueryIndexManager
     private readonly QueryAdminService.QueryAdminServiceClient _stellarQueryAdminClient;
     private readonly IRetryOrchestrator _retryHandler;
 
+    /// <summary>
+    /// RFC 77: the span of each WaitForIndexOnline call inside WatchIndexes.
+    /// </summary>
+    internal const string WaitForIndexOnlineSpanName = "manager_query_wait_for_index_online";
+
     public StellarQueryIndexManager(StellarCluster stellarCluster)
     {
-        _stellarQueryAdminClient = new QueryAdminService.QueryAdminServiceClient(stellarCluster.GrpcChannel);
+        _stellarQueryAdminClient = new QueryAdminService.QueryAdminServiceClient(stellarCluster.CallInvoker);
         _stellarCluster = stellarCluster;
         _retryHandler = stellarCluster.RetryHandler;
     }
@@ -38,13 +44,16 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         if (opts.ScopeNameValue != null) protoRequest.ScopeName = opts.ScopeNameValue;
         if (opts.CollectionNameValue != null) protoRequest.CollectionName = opts.CollectionNameValue;
 
-        var grpcCall = async () => await _stellarQueryAdminClient
-            .GetAllIndexesAsync(protoRequest, _stellarCluster.GrpcCallOptions()).ConfigureAwait(false);
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.GetAllIndexes, OuterRequestSpans.ServiceSpan.N1QLQuery, "GetAllIndexes", options?.RequestSpanValue);
         var request = new StellarRequest
         {
+            Span = span,
             Idempotent = true,
-            Token = opts.TokenValue
+            Token = opts.TokenValue,
+            Timeout = _stellarCluster.ClusterOptions.ManagementTimeout
         };
+        var grpcCall = async () => await _stellarQueryAdminClient
+            .GetAllIndexesAsync(protoRequest, _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue)).ConfigureAwait(false);
 
         var response = await _retryHandler.RetryAsync(grpcCall, request).ConfigureAwait(false);
 
@@ -72,21 +81,24 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         var protoRequest = new CreateIndexRequest
         {
             BucketName = bucketName,
-            Name = indexName,
-            Deferred = opts.DeferredValue,
-            IgnoreIfExists = opts.IgnoreIfExistsValue
+            Name = indexName
         };
+        if (opts.DeferredValue) protoRequest.Deferred = true;
+        if (opts.IgnoreIfExistsValue) protoRequest.IgnoreIfExists = true;
         if (opts.ScopeNameValue != null) protoRequest.ScopeName = opts.ScopeNameValue;
         if (opts.CollectionNameValue != null) protoRequest.CollectionName = opts.CollectionNameValue;
         protoRequest.Fields.AddRange(indexKeys);
 
-        var grpcCall = async () => await _stellarQueryAdminClient.CreateIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions())
-            .ConfigureAwait(false);
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.CreateIndex, OuterRequestSpans.ServiceSpan.N1QLQuery, "CreateIndex", options?.RequestSpanValue);
         var request = new StellarRequest
         {
+            Span = span,
             Idempotent = false,
-            Token = opts.TokenValue
+            Token = opts.TokenValue,
+            Timeout = _stellarCluster.ClusterOptions.ManagementTimeout
         };
+        var grpcCall = async () => await _stellarQueryAdminClient.CreateIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue))
+            .ConfigureAwait(false);
 
         _ = await _retryHandler.RetryAsync(grpcCall, request).ConfigureAwait(false);
     }
@@ -96,21 +108,24 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         var opts = options?.AsReadOnly() ?? CreatePrimaryQueryIndexOptions.DefaultReadOnly;
         var protoRequest = new CreatePrimaryIndexRequest
         {
-            BucketName = bucketName,
-            Deferred = opts.DeferredValue,
-            IgnoreIfExists = opts.IgnoreIfExistsValue
+            BucketName = bucketName
         };
+        if (opts.DeferredValue) protoRequest.Deferred = true;
+        if (opts.IgnoreIfExistsValue) protoRequest.IgnoreIfExists = true;
         if (opts.ScopeNameValue != null) protoRequest.ScopeName = opts.ScopeNameValue;
         if (opts.CollectionNameValue != null) protoRequest.CollectionName = opts.CollectionNameValue;
         if (opts.IndexNameValue != null) protoRequest.Name = opts.IndexNameValue;
 
-        var grpcCall = async () => await _stellarQueryAdminClient
-            .CreatePrimaryIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions()).ConfigureAwait(false);
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.CreatePrimaryIndex, OuterRequestSpans.ServiceSpan.N1QLQuery, "CreatePrimaryIndex", options?.RequestSpanValue);
         var request = new StellarRequest
         {
+            Span = span,
             Idempotent = false,
-            Token = opts.TokenValue
+            Token = opts.TokenValue,
+            Timeout = _stellarCluster.ClusterOptions.ManagementTimeout
         };
+        var grpcCall = async () => await _stellarQueryAdminClient
+            .CreatePrimaryIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue)).ConfigureAwait(false);
         _ = await _retryHandler.RetryAsync(grpcCall, request).ConfigureAwait(false);
     }
 
@@ -120,19 +135,22 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         var protoRequest = new DropIndexRequest
         {
             BucketName = bucketName,
-            Name = indexName,
-            IgnoreIfMissing = !opts.IgnoreIfExistsValue //TODO: is this right?
+            Name = indexName
         };
+        if (opts.IgnoreIfExistsValue) protoRequest.IgnoreIfMissing = true;
         if (opts.ScopeNameValue != null) protoRequest.ScopeName = opts.ScopeNameValue;
         if (opts.CollectionNameValue != null) protoRequest.CollectionName = opts.CollectionNameValue;
 
-        var grpcCall = async () => await _stellarQueryAdminClient.DropIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions())
-            .ConfigureAwait(false);
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.DropIndex, OuterRequestSpans.ServiceSpan.N1QLQuery, "DropIndex", options?.RequestSpanValue);
         var request = new StellarRequest
         {
+            Span = span,
             Idempotent = false,
-            Token = opts.TokenValue
+            Token = opts.TokenValue,
+            Timeout = _stellarCluster.ClusterOptions.ManagementTimeout
         };
+        var grpcCall = async () => await _stellarQueryAdminClient.DropIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue))
+            .ConfigureAwait(false);
 
         _ = await _retryHandler.RetryAsync(grpcCall, request).ConfigureAwait(false);
     }
@@ -142,20 +160,23 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         var opts = options?.AsReadOnly() ?? DropPrimaryQueryIndexOptions.DefaultReadOnly;
         var protoRequest = new DropPrimaryIndexRequest
         {
-            BucketName = bucketName,
-            IgnoreIfMissing = !opts.IgnoreIfExistsValue //TODO: Is this right?
+            BucketName = bucketName
         };
+        if (opts.IgnoreIfExistsValue) protoRequest.IgnoreIfMissing = true;
         if (opts.IndexNameValue != null) protoRequest.Name = opts.IndexNameValue;
         if (opts.ScopeNameValue != null) protoRequest.ScopeName = opts.ScopeNameValue;
         if (opts.CollectionNameValue != null) protoRequest.CollectionName = opts.CollectionNameValue;
 
-        var grpcCall = async () => await _stellarQueryAdminClient.DropPrimaryIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions())
-            .ConfigureAwait(false);
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.DropPrimaryIndex, OuterRequestSpans.ServiceSpan.N1QLQuery, "DropPrimaryIndex", options?.RequestSpanValue);
         var request = new StellarRequest
         {
+            Span = span,
             Idempotent = false,
-            Token = opts.TokenValue
+            Token = opts.TokenValue,
+            Timeout = _stellarCluster.ClusterOptions.ManagementTimeout
         };
+        var grpcCall = async () => await _stellarQueryAdminClient.DropPrimaryIndexAsync(protoRequest, _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue))
+            .ConfigureAwait(false);
 
         _ = await _retryHandler.RetryAsync(grpcCall, request).ConfigureAwait(false);
     }
@@ -170,13 +191,16 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         if (opts.ScopeNameValue != null) protoRequest.ScopeName = opts.ScopeNameValue;
         if (opts.CollectionNameValue != null) protoRequest.CollectionName = opts.CollectionNameValue;
 
-        var grpcCall = async () => await _stellarQueryAdminClient.BuildDeferredIndexesAsync(protoRequest, _stellarCluster.GrpcCallOptions())
-            .ConfigureAwait(false);
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.BuildDeferredIndexes, OuterRequestSpans.ServiceSpan.N1QLQuery, "BuildDeferredIndexes", options?.RequestSpanValue);
         var request = new StellarRequest
         {
+            Span = span,
             Idempotent = false,
-            Token = opts.TokenValue
+            Token = opts.TokenValue,
+            Timeout = _stellarCluster.ClusterOptions.ManagementTimeout
         };
+        var grpcCall = async () => await _stellarQueryAdminClient.BuildDeferredIndexesAsync(protoRequest, _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue))
+            .ConfigureAwait(false);
 
         _ = await _retryHandler.RetryAsync(grpcCall, request).ConfigureAwait(false);
     }
@@ -185,7 +209,32 @@ internal class StellarQueryIndexManager : IQueryIndexManager
         WatchQueryIndexOptions? options = null)
     {
         var opts = options?.AsReadOnly() ?? WatchQueryIndexOptions.DefaultReadOnly;
-        var tasks = indexNames.Select(name =>
+
+        // RFC 77: WatchIndexes is a composite command. Its span has no db.operation, and it has one
+        // manager_query_wait_for_index_online span (db.operation WaitForIndexOnline) for each index.
+        using var span = _stellarCluster.ManagerSpan(OuterRequestSpans.ManagerSpan.Query.WatchIndexes,
+            OuterRequestSpans.ServiceSpan.N1QLQuery, null, options?.RequestSpanValue);
+        // Each WaitForIndexOnlineAsync adds its request before its first await, and Task.WhenAll starts them one
+        // at a time on this thread, so the list needs no lock. The finally block reads it after every task is done.
+        var requests = new List<StellarRequest>();
+        try
+        {
+            await Task.WhenAll(indexNames.Select(WaitForIndexOnlineAsync)).ConfigureAwait(false);
+            span.SetStatus(RequestSpanStatusCode.Ok);
+        }
+        catch
+        {
+            span.SetStatus(RequestSpanStatusCode.Error);
+            throw;
+        }
+        finally
+        {
+            uint retries = 0;
+            foreach (var request in requests) retries += request.Attempts;
+            span.SetAttribute(OuterRequestSpans.Attributes.Retries, retries);
+        }
+
+        async Task<WaitForIndexOnlineResponse> WaitForIndexOnlineAsync(string name)
         {
             var protoRequest = new WaitForIndexOnlineRequest
             {
@@ -193,16 +242,25 @@ internal class StellarQueryIndexManager : IQueryIndexManager
                 CollectionName = opts.CollectionNameValue ?? "_default",
                 ScopeName = opts.ScopeNameValue ?? "_default"
             };
+            using var indexSpan = _stellarCluster.ManagerSpan(WaitForIndexOnlineSpanName,
+                OuterRequestSpans.ServiceSpan.N1QLQuery, "WaitForIndexOnline", span);
+            var request = new StellarRequest
+            {
+                Span = indexSpan,
+                Idempotent = false,
+                Token = opts.TokenValue,
+                Timeout = opts.TimeoutValue
+            };
+            requests.Add(request);
+
             async Task<WaitForIndexOnlineResponse> GrpcCall() =>
                 await _stellarQueryAdminClient.WaitForIndexOnlineAsync(protoRequest,
-                        _stellarCluster.GrpcCallOptions(opts.TimeoutValue, opts.TokenValue))
+                        _stellarCluster.GrpcCallOptions(request.RemainingTimeout, opts.TokenValue))
                     .ConfigureAwait(false);
 
-            var request = new StellarRequest { Idempotent = false, Token = opts.TokenValue };
-            return _retryHandler.RetryAsync((Func<Task<WaitForIndexOnlineResponse>>?)GrpcCall,
-                request);
-        });
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            return await _retryHandler.RetryAsync((Func<Task<WaitForIndexOnlineResponse>>?)GrpcCall,
+                request).ConfigureAwait(false);
+        }
     }
 }
 #endif

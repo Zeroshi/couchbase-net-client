@@ -9,14 +9,31 @@ namespace Couchbase.Core.Configuration.Server
         /// <summary>
         /// Starts the config handler
         /// </summary>
-        /// <param name="withPolling">Enable polling via CCCP.</param>
-        void Start(bool withPolling = false);
+        void Start();
 
         /// <summary>
-        /// Publishes a config to the handler and any subscribers
+        /// Starts the HTTP streaming listener of a bucket, for a cluster where KV does not serve configs.
         /// </summary>
-        /// <param name="config">The <see cref="BucketConfig"/> to publish.</param>
-        void Publish(BucketConfig config);
+        /// <param name="name">The name of the bucket, or null to start the listener of every bucket.</param>
+        void StartHttpStreaming(string? name = null);
+
+        /// <summary>
+        /// Publishes a cluster config. It goes to App Telemetry and to the cluster context, not to the buckets.
+        /// </summary>
+        /// <param name="config">The cluster config to publish.</param>
+        void PublishClusterConfig(ClusterConfig config);
+
+        /// <summary>
+        /// Publishes a bucket config. It goes to App Telemetry, to the cluster context for the cluster capabilities
+        /// and labels, and to every bucket subscriber.
+        /// </summary>
+        /// <param name="config">The bucket config to publish.</param>
+        void PublishBucketConfig(BucketConfig config);
+
+        /// <summary>
+        /// Starts to send configs to the cluster context. Before this call the context gets no config.
+        /// </summary>
+        void SubscribeCluster();
 
         /// <summary>
         /// Subscribe to the config handler to receive cluster map updates.
@@ -29,18 +46,6 @@ namespace Couchbase.Core.Configuration.Server
         /// </summary>
         /// <param name="configSubscriber"></param>
         void Unsubscribe(IConfigUpdateEventSink configSubscriber);
-
-        /// <summary>
-        /// Fetch a <see cref="BucketConfig"/> from the listener if they are a subscriber.
-        /// </summary>
-        /// <param name="bucketName">The name of the bucket.</param>
-        /// <returns>A <see cref="BucketConfig"/> for a <see cref="IBucket"/> subscriber.</returns>
-        BucketConfig Get(string bucketName);
-
-        /// <summary>
-        /// Clears the subscribers.
-        /// </summary>
-        void Clear();
     }
 }
 

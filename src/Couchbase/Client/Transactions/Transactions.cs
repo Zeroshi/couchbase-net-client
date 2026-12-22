@@ -2,10 +2,13 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.IO.Serializers;
+using Couchbase.Core.IO.Serializers.SystemTextJson;
 using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
@@ -20,8 +23,6 @@ using Couchbase.Client.Transactions.Error.External;
 using Couchbase.Client.Transactions.Internal.Test;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Serialization;
 
 namespace Couchbase.Client.Transactions
 {
@@ -35,26 +36,30 @@ namespace Couchbase.Client.Transactions
         /// </summary>
         public static readonly TimeSpan OpRetryDelay = TimeSpan.FromMilliseconds(3);
 
-        internal static readonly ITypeSerializer MetadataSerializer = new DefaultSerializer(
-            deserializationSettings: new JsonSerializerSettings
-            {
-                ContractResolver = new CamelCasePropertyNamesContractResolver(),
+        /// <summary>
+        /// JsonSerializerOptions used for transaction metadata serialization.
+        /// </summary>
+        /// <remarks>
+        /// Note: We intentionally do NOT use PropertyNamingPolicy here because:
+        /// 1. All transaction metadata classes have explicit [JsonPropertyName] attributes
+        /// 2. Dictionary keys (like forward compatibility maps) must preserve exact casing
+        /// 3. The transaction protocol defines specific field names that must not be transformed
+        /// </remarks>
+        internal static readonly JsonSerializerOptions MetadataJsonOptions = new()
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            Converters = { new JsonStringEnumConverter() },
+        };
 
-                DateParseHandling = DateParseHandling.DateTimeOffset
-            },
-            serializerSettings: new JsonSerializerSettings
-            {
-                ContractResolver = new CamelCasePropertyNamesContractResolver(),
-
-                DateParseHandling = DateParseHandling.DateTimeOffset
-            });
+        internal static readonly ITypeSerializer MetadataSerializer =
+            SystemTextJsonSerializer.Create(MetadataJsonOptions);
 
         internal static readonly ITypeTranscoder MetadataTranscoder = new JsonTranscoder(MetadataSerializer);
 
         private static long InstancesCreated;
         private static long InstancesCreatedDoingBackgroundCleanup;
         private readonly ICluster _cluster;
-        private readonly IRedactor _redactor;
+        private readonly Redactor _redactor;
         private readonly ILoggerFactory loggerFactory;
         private readonly ILogger<Transactions> _logger;
         private readonly CleanupWorkQueue _cleanupWorkQueue;
@@ -105,7 +110,9 @@ namespace Couchbase.Client.Transactions
         {
             _cluster = cluster ?? throw new ArgumentNullException(nameof(cluster));
             Config = config ?? throw new ArgumentNullException(nameof(config));
-            _redactor = _cluster.ClusterServices.GetService(typeof(IRedactor)) as IRedactor ?? throw new ArgumentNullException(nameof(IRedactor), "Redactor implementation not registered.");
+            // A caller-supplied ICluster need not carry the SDK's internal services; None is the default level.
+            _redactor = _cluster.ClusterServices.GetService(typeof(Redactor)) as Redactor
+                ?? new Redactor(RedactionLevel.None);
             _requestTracer = cluster.ClusterServices.GetService(typeof(IRequestTracer)) as IRequestTracer ?? new NoopRequestTracer();
             Interlocked.Increment(ref InstancesCreated);
             if (config.CleanupConfig.CleanupLostAttempts)
@@ -122,15 +129,15 @@ namespace Couchbase.Client.Transactions
 
             _cleaner = new Cleaner(cluster, Config.KeyValueTimeout, loggerFactory, creatorName: nameof(Transactions));
 
-            _logger.LogInformation($"Creating new Transactions instance, {InstancesCreated} created");
+            _logger.LogInformation("Creating new Transactions instance, {instancesCreated} created", InstancesCreated);
             if (!config.CleanupConfig.CleanupLostAttempts) return;
-            _logger.LogInformation($"Transactions creating new LostTransactionManager");
+            _logger.LogInformation("Transactions creating new LostTransactionManager");
             var collections = config.CleanupConfig.CollectionsList;
             if (config.MetadataCollection != null)
             {
                 collections.Add(config.MetadataCollection);
             }
-            _lostTransactionsCleanup = new LostTransactionManager(_cluster, loggerFactory, config.CleanupConfig.CleanupWindow, config.KeyValueTimeout, collections: collections);
+            _lostTransactionsCleanup = new LostTransactionManager(_cluster, loggerFactory, config.CleanupConfig.CleanupWindow, config.KeyValueTimeout, collections: collections, redactor: _redactor);
 
             // TODO: whatever the equivalent of 'cluster.environment().eventBus().publish(new TransactionsStarted(config));' is.
         }

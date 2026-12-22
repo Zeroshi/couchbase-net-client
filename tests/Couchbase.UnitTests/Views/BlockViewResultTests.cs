@@ -9,6 +9,8 @@ using Couchbase.UnitTests.Utils;
 using Couchbase.Views;
 using Xunit;
 
+#pragma warning disable CS0618 // Type or member is obsolete
+
 namespace Couchbase.UnitTests.Views
 {
     public class BlockViewResultTests
@@ -69,11 +71,11 @@ namespace Couchbase.UnitTests.Views
             using var stream = ResourceHelper.ReadResourceAsStream(@"Documents\Views\200-success.json");
 
             using var viewResult = new BlockViewResult<dynamic, dynamic>(HttpStatusCode.OK, "OK", stream, new DefaultSerializer());
-            await viewResult.InitializeAsync().ConfigureAwait(false);
+            await viewResult.InitializeAsync();
 
             // Act
 
-            var result = await viewResult.ToListAsync().ConfigureAwait(false);
+            var result = await viewResult.ToListAsync();
 
             // Assert
 
@@ -89,8 +91,8 @@ namespace Couchbase.UnitTests.Views
 
             // Act
 
-            await viewResult.InitializeAsync().ConfigureAwait(false);
-            var result = await viewResult.ToListAsync().ConfigureAwait(false);
+            await viewResult.InitializeAsync();
+            var result = await viewResult.ToListAsync();
 
             // Assert
 
@@ -108,7 +110,7 @@ namespace Couchbase.UnitTests.Views
 
             // Act/Assert
 
-            await Assert.ThrowsAsync<InvalidOperationException>(() => viewResult.ToListAsync().AsTask()).ConfigureAwait(false);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => viewResult.ToListAsync().AsTask());
         }
 
         [Theory]
@@ -121,12 +123,12 @@ namespace Couchbase.UnitTests.Views
             using var stream = ResourceHelper.ReadResourceAsStream(filename);
 
             using var viewResult = new BlockViewResult<dynamic, dynamic>(HttpStatusCode.OK, "OK", stream, new DefaultSerializer());
-            await viewResult.InitializeAsync().ConfigureAwait(false);
+            await viewResult.InitializeAsync();
 
             // Act/Assert
 
-            await viewResult.ToListAsync().ConfigureAwait(false);
-            await Assert.ThrowsAsync<StreamAlreadyReadException>(() => viewResult.ToListAsync().AsTask()).ConfigureAwait(false);
+            await viewResult.ToListAsync();
+            await Assert.ThrowsAsync<StreamAlreadyReadException>(() => viewResult.ToListAsync().AsTask());
         }
 
         [Fact]
@@ -137,11 +139,11 @@ namespace Couchbase.UnitTests.Views
             using var stream = ResourceHelper.ReadResourceAsStream(@"Documents\Views\200-success.json");
 
             using var viewResult = new BlockViewResult<dynamic, dynamic>(HttpStatusCode.OK, "OK", stream, new DefaultSerializer());
-            await viewResult.InitializeAsync().ConfigureAwait(false);
+            await viewResult.InitializeAsync();
 
             // Act
 
-            await viewResult.ToListAsync().ConfigureAwait(false);
+            await viewResult.ToListAsync();
 
             // Assert
 
@@ -163,7 +165,7 @@ namespace Couchbase.UnitTests.Views
 
             // Act
 
-            await viewResult.InitializeAsync().ConfigureAwait(false);
+            await viewResult.InitializeAsync();
 
             // Assert
 
@@ -181,8 +183,8 @@ namespace Couchbase.UnitTests.Views
 
             // Act/Assert
 
-            await viewResult.InitializeAsync().ConfigureAwait(false);
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await viewResult.InitializeAsync().ConfigureAwait(false)).ConfigureAwait(false);
+            await viewResult.InitializeAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await viewResult.InitializeAsync());
         }
 
         #endregion

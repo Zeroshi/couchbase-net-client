@@ -5,12 +5,14 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Couchbase.Core;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.IO.Operations;
 using Couchbase.Management.Eventing.Internal;
 using Couchbase.Utils;
+using Couchbase.Core.Logging;
 using Microsoft.Extensions.Logging;
 using CollectionNotFoundException = Couchbase.Management.Collections.CollectionNotFoundException;
 
@@ -20,19 +22,21 @@ namespace Couchbase.Management.Eventing
     {
         private readonly IEventingFunctionService _service;
         private readonly ILogger<EventingFunctionManager> _logger;
+        private readonly Redactor _redactor;
         private readonly IRequestTracer _tracer;
         private readonly EventingFunctionKeyspace? _managementScope;
         private readonly IServiceUriProvider _serviceUriProvider;
-        private IAppTelemetryCollector _appTelemetryCollector;
 
-        public EventingFunctionManager(IEventingFunctionService service, ILogger<EventingFunctionManager> logger, IRequestTracer tracer, IServiceUriProvider serviceUriProvider, IAppTelemetryCollector appTelemetryCollector, EventingFunctionKeyspace? managementScope = null)
+        public EventingFunctionManager(IEventingFunctionService service, ILogger<EventingFunctionManager> logger,
+            Redactor redactor, IRequestTracer tracer, IServiceUriProvider serviceUriProvider,
+            EventingFunctionKeyspace? managementScope = null)
         {
             _service = service;
             _logger = logger;
-            _tracer = tracer;
+            _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
+            _tracer = tracer ?? NoopRequestTracer.Instance;
             _managementScope = managementScope;
             _serviceUriProvider = serviceUriProvider ?? throw new ArgumentNullException(nameof(serviceUriProvider));
-            _appTelemetryCollector = appTelemetryCollector ?? throw new ArgumentNullException(nameof(appTelemetryCollector));
         }
 
         private CancellationTokenPairSource CreateRetryTimeoutCancellationTokenSource(FunctionOptionsBase options) =>
@@ -63,32 +67,38 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(function.Name)}";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.UpsertFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.UpsertFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.UpsertFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.PostAsync(uri, rootSpan, encodeSpan, tokenPair.Token, function,
                         managementScope: _managementScope).ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
+
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return;
                     }
 
@@ -111,14 +121,25 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
-                _logger.LogError(e, $"An error occurred while upserting event function {function.Name}.");
+                _service.RecordError(e, options.Token, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                _logger.LogError(e, "An error occurred while upserting event function {name}.",
+                    _redactor.MetaData(function.Name));
                 throw;
             }
         }
@@ -131,32 +152,38 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(name)}";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.DropFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.DropFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.DropFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.DeleteAsync(uri, rootSpan, encodeSpan, tokenPair.Token)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
+
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return;
                     }
 
@@ -175,13 +202,23 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
+                _service.RecordError(e, options.Token, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 _logger.LogError(e, "An error occurred while dropping eventing function '{function}'.", Uri.EscapeDataString(name));
                 throw;
             }
@@ -195,32 +232,37 @@ namespace Couchbase.Management.Eventing
 
             const string path = "/api/v1/functions";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.GetAllFunctions, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.GetAllFunctions, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.GetAllFunctions,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.GetAsync(uri, rootSpan, encodeSpan, tokenPair.Token)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
-                    response.EnsureSuccessStatusCode();
+                    operationElapsed = requestStopwatch.Elapsed;
 
-                    _appTelemetryCollector.IncrementMetrics(
+                    MetricTracker.AppTelemetry.TrackOperation(
                         operationElapsed,
                         eventingNode.NodesAdapter.CanonicalHostname,
                         eventingNode.NodesAdapter.AlternateHostname,
                         eventingNode.NodeUuid,
                         AppTelemetryServiceType.Eventing,
                         AppTelemetryCounterType.Total);
+
+                    await response.ThrowIfBadRequestAsync().ConfigureAwait(false);
+                    response.EnsureSuccessStatusCode();
 
                     using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
                     var allFunctions = await JsonSerializer.DeserializeAsync(stream, EventingSerializerContext.Primary.EventingFunctionList)
@@ -247,13 +289,25 @@ namespace Couchbase.Management.Eventing
 
                         return false;
                     });
+
+                    rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                     return filteredFunctions;
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
+                _service.RecordError(e, options.Token, readOnly: true);
+                tracker.SetError(e);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 _logger.LogError(e, "An error occurred while getting all eventing functions.");
                 throw;
             }
@@ -267,37 +321,42 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(name)}";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.GetFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.GetFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.GetFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                    using var response = await _service.GetAsync(uri, rootSpan, encodeSpan, tokenPair.Token)
                         .ConfigureAwait(false);
-                   operationElapsed = requestStopwatch?.Elapsed;
+                   operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
 
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
-
                         using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
                         var deserialized = await JsonSerializer.DeserializeAsync(stream, EventingSerializerContext.Primary.EventingFunction)
                             .ConfigureAwait(false);
+
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return deserialized ?? throw new CouchbaseException($"Could not parse response for {nameof(GetFunctionAsync)})");
                     }
 
@@ -316,15 +375,24 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
-
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
-                _logger.LogError(e, $"An error occurred while getting event function {name}.");
+                _service.RecordError(e, options.Token, readOnly: true);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                _logger.LogError(e, "An error occurred while getting event function {name}.", _redactor.MetaData(name));
                 throw;
             }
         }
@@ -337,32 +405,38 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(name)}/pause";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.PauseFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.PauseFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.PauseFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.PostAsync(uri, rootSpan, encodeSpan, tokenPair.Token, managementScope: _managementScope)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
+
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return;
                     }
 
@@ -381,14 +455,18 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
-                _logger.LogError(e, $"An error occurred while pausing eventing function '{name}'.");
+                _service.RecordError(e, options.Token, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                _logger.LogError(e, "An error occurred while pausing eventing function {name}.",
+                    _redactor.MetaData(name));
                 throw;
             }
         }
@@ -401,32 +479,38 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(name)}/resume";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.ResumeFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.ResumeFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.ResumeFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.PostAsync(uri, rootSpan, encodeSpan, tokenPair.Token, managementScope: _managementScope)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
+
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return;
                     }
 
@@ -443,14 +527,25 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
-                _logger.LogError(e, $"An error occurred while resume eventing function '{name}'.");
+                _service.RecordError(e, options.Token, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                _logger.LogError(e, "An error occurred while resume eventing function {name}.",
+                    _redactor.MetaData(name));
                 throw;
             }
         }
@@ -463,32 +558,38 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(name)}/deploy";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.DeployFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.DeployFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.DeployFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.PostAsync(uri, rootSpan, encodeSpan, tokenPair.Token, managementScope: _managementScope)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
+
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return;
                     }
 
@@ -505,14 +606,25 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
-                _logger.LogError(e, $"An error occurred while pausing eventing function '{name}'.");
+                _service.RecordError(e, options.Token, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                _logger.LogError(e, "An error occurred while pausing eventing function {name}.",
+                    _redactor.MetaData(name));
                 throw;
             }
         }
@@ -525,32 +637,38 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/functions/{Uri.EscapeDataString(name)}/undeploy";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.UndeployFunction, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.UndeployFunction, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.UndeployFunction,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.PostAsync(uri, rootSpan, encodeSpan, tokenPair.Token, managementScope: _managementScope)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
+                    operationElapsed = requestStopwatch.Elapsed;
+
+                    MetricTracker.AppTelemetry.TrackOperation(
+                        operationElapsed,
+                        eventingNode.NodesAdapter.CanonicalHostname,
+                        eventingNode.NodesAdapter.AlternateHostname,
+                        eventingNode.NodeUuid,
+                        AppTelemetryServiceType.Eventing,
+                        AppTelemetryCounterType.Total);
+
                     if (response.IsSuccessStatusCode)
                     {
-                        _appTelemetryCollector.IncrementMetrics(
-                            operationElapsed,
-                            eventingNode.NodesAdapter.CanonicalHostname,
-                            eventingNode.NodesAdapter.AlternateHostname,
-                            eventingNode.NodeUuid,
-                            AppTelemetryServiceType.Eventing,
-                            AppTelemetryCounterType.Total);
+                        rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                         return;
                     }
 
@@ -567,14 +685,25 @@ namespace Couchbase.Management.Eventing
                     }
 
                     //throw any non-specific errors
-                    throw new CouchbaseException(content);
+                    throw response.CreateUnmappedError(content);
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
-                _logger.LogError(e, $"An error occurred while un-deploying eventing function '{name}'.");
+                _service.RecordError(e, options.Token, readOnly: false);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+                _logger.LogError(e, "An error occurred while un-deploying eventing function {name}.",
+                    _redactor.MetaData(name));
                 throw;
             }
         }
@@ -587,26 +716,28 @@ namespace Couchbase.Management.Eventing
 
             var path = $"/api/v1/status";
             var (eventingNode, uri) = GetUri(path);
-            var requestStopwatch = _appTelemetryCollector.StartNewLightweightStopwatch();
+            var requestStopwatch = LightweightStopwatch.StartNew();
             TimeSpan? operationElapsed;
 
-            try
-            {
-                using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.FunctionsStatus, options)
+            using var rootSpan = RootSpan(OuterRequestSpans.ManagerSpan.Eventing.FunctionsStatus, options)
                     .WithLocalAddress()
                     .WithStatement(path)
                     .WithCommonTags();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Eventing.FunctionsStatus,
+                rootSpan);
+            try
+            {
                 using var encodeSpan = rootSpan.DispatchSpan(options);
                 using (var tokenPair = CreateRetryTimeoutCancellationTokenSource(options))
                 {
-                    requestStopwatch?.Restart();
+                    requestStopwatch.Restart();
                     using var response = await _service.GetAsync(uri, rootSpan, encodeSpan, tokenPair.Token)
                         .ConfigureAwait(false);
-                    operationElapsed = requestStopwatch?.Elapsed;
-                    response.EnsureSuccessStatusCode();
+                    operationElapsed = requestStopwatch.Elapsed;
 
-                    _appTelemetryCollector.IncrementMetrics(
+                    MetricTracker.AppTelemetry.TrackOperation(
                         operationElapsed,
                         eventingNode.NodesAdapter.CanonicalHostname,
                         eventingNode.NodesAdapter.AlternateHostname,
@@ -614,17 +745,31 @@ namespace Couchbase.Management.Eventing
                         AppTelemetryServiceType.Eventing,
                         AppTelemetryCounterType.Total);
 
+                    await response.ThrowIfBadRequestAsync().ConfigureAwait(false);
+                    response.EnsureSuccessStatusCode();
+
                     using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
 
                     var deserialized = await JsonSerializer.DeserializeAsync(stream, EventingSerializerContext.Primary.EventingStatus)
                         .ConfigureAwait(false);
+                    rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                     return deserialized ?? new EventingStatus();
                 }
             }
             catch (Exception e)
             {
-                operationElapsed = requestStopwatch?.Elapsed;
-                _appTelemetryCollector.IncrementAppTelemetryErrors(AppTelemetryServiceType.Eventing, e, options.Timeout, operationElapsed, eventingNode.NodesAdapter.CanonicalHostname, eventingNode.NodesAdapter.AlternateHostname, eventingNode.NodeUuid);
+                _service.RecordError(e, options.Token, readOnly: true);
+                operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Eventing,
+                    e,
+                    options.Timeout,
+                    operationElapsed,
+                    eventingNode.NodesAdapter.CanonicalHostname,
+                    eventingNode.NodesAdapter.AlternateHostname,
+                    eventingNode.NodeUuid);
+                tracker.SetError(e);
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 _logger.LogError(e, "An error occurred while getting the eventing function status.");
                 throw;
             }

@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -37,8 +38,8 @@ using Couchbase.Client.Transactions.LogUtil;
 using Couchbase.Client.Transactions.Support;
 using Couchbase.Core.IO.Operations;
 using Couchbase.Core.IO.Transcoders;
+using Couchbase.Utils;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json.Linq;
 using static Couchbase.Client.Transactions.Error.ErrorBuilder;
 using Exception = System.Exception;
 using ILoggerFactory = Microsoft.Extensions.Logging.ILoggerFactory;
@@ -56,7 +57,7 @@ namespace Couchbase.Client.Transactions
         private readonly MergedTransactionConfig _config;
         private readonly ITestHooks _testHooks;
         private readonly int _unstagingConcurrency = 100;
-        internal IRedactor Redactor { get; }
+        internal Redactor Redactor { get; }
         internal AttemptStates AttemptState = AttemptStates.NOTHING_WRITTEN;
         private readonly ErrorTriage _triage;
 
@@ -73,6 +74,7 @@ namespace Couchbase.Client.Transactions
         private readonly ILoggerFactory _loggerFactory;
         private readonly ICluster _cluster;
         private readonly ITypeSerializer _nonStreamingTypeSerializer;
+        private readonly ITypeTranscoder _defaultUserTranscoder;
         private readonly IRequestTracer _requestTracer;
         private Uri? _lastDispatchedQueryNode = null;
         private bool _singleQueryTransactionMode = false;
@@ -98,7 +100,7 @@ namespace Couchbase.Client.Transactions
             TransactionContext overallContext,
             string attemptId,
             ITestHooks? testHooks,
-            IRedactor redactor,
+            Redactor redactor,
             ILoggerFactory loggerFactory,
             ICluster cluster,
             IDocumentRepository? documentRepository = null,
@@ -108,6 +110,7 @@ namespace Couchbase.Client.Transactions
         {
             _cluster = cluster;
             _nonStreamingTypeSerializer = NonStreamingSerializerWrapper.FromCluster(_cluster);
+            _defaultUserTranscoder = new JsonTranscoder(_nonStreamingTypeSerializer);
             _requestTracer = requestTracer ?? new NoopRequestTracer();
             AttemptId = attemptId ?? throw new ArgumentNullException(nameof(attemptId));
             _overallContext = overallContext ?? throw new ArgumentNullException(nameof(overallContext));
@@ -345,8 +348,9 @@ namespace Couchbase.Client.Transactions
                     return null;
                 }
 
-                var getResult = TransactionGetResult.FromQueryGet(collection, id, firstResult);
-                Logger.LogDebug("GetWithQuery found doc (id = {id}, cas = {cas})", id, getResult.Cas);
+                var getResult = TransactionGetResult.FromQueryGet(collection, id, firstResult, _defaultUserTranscoder);
+                Logger.LogDebug("GetWithQuery found doc (id = {id}, cas = {cas})",
+                    Redactor.UserData(id), getResult.Cas);
                 return getResult;
             }
             catch (TransactionOperationFailedException)
@@ -423,7 +427,7 @@ namespace Couchbase.Client.Transactions
                 var findEntryTask =
                     _atr?.FindEntryForTransaction(docAtrCollection, blockingTxn.AtrRef.Id!, blockingTxn.Id!.AttemptId)
                     ?? AtrRepository.FindEntryForTransaction(docAtrCollection, blockingTxn.AtrRef.Id!,
-                        blockingTxn.Id!.AttemptId, _config.KeyValueTimeout);
+                        blockingTxn.Id!.AttemptId, _config.KeyValueTimeout, Logger);
 
                 AtrEntry? atrEntry = null;
                 try
@@ -577,8 +581,8 @@ namespace Couchbase.Client.Transactions
             var opId = Guid.NewGuid().ToString();
             if (stagedOld?.Type == StagedMutationType.Insert)
             {
-                return await CreateStagedInsert(doc.Collection, doc.Id, content, opId, doc.Cas, traceSpan.Item, options.Transcoder)
-                    .CAF();
+                return await CreateStagedInsert(doc.Collection, doc.Id, content, opId, doc.Cas, traceSpan.Item, options.Transcoder,
+                    options.Expiry).CAF();
             }
 
             return await CreateStagedReplace(doc, content, opId, accessDeleted: doc.IsDeleted, parentSpan: traceSpan.Item, options.Transcoder, options.Expiry)
@@ -587,9 +591,10 @@ namespace Couchbase.Client.Transactions
 
         private void CheckForBinaryContent(object content, ITypeTranscoder? transcoder)
         {
-            // we use the same logic as when we stage this in KV
-            var wrapper = new JObjectContentWrapper(content, transcoder);
-            if (wrapper.Flags.DataFormat == DataFormat.Binary)
+            // Binary content isn't supported for transactional queries.
+            // Check if transcoder is binary-specific or if content is a byte array.
+            transcoder ??= _defaultUserTranscoder;
+            if (transcoder is RawBinaryTranscoder || content is byte[])
             {
                 throw ErrorBuilder.CreateError(this, ErrorClass.FailOther,
                     new FeatureNotAvailableException(
@@ -624,7 +629,7 @@ namespace Couchbase.Client.Transactions
                     throw new DocumentNotFoundException();
                 }
 
-                var getResult = TransactionGetResult.FromQueryGet(doc.Collection, doc.Id, firstResult);
+                var getResult = TransactionGetResult.FromQueryGet(doc.Collection, doc.Id, firstResult, _defaultUserTranscoder);
                 return getResult;
             }
             catch (TransactionOperationFailedException)
@@ -646,17 +651,32 @@ namespace Couchbase.Client.Transactions
             }
         }
 
-        private static object TxDataForReplaceAndRemove(TransactionGetResult doc)
+        private object TxDataForReplaceAndRemove(TransactionGetResult doc)
         {
             var txdata = new Dictionary<string, object?>();
             txdata["kv"] = true;
             txdata["scas"] = doc.Cas.ToString(CultureInfo.InvariantCulture);
             if (doc.TxnMeta != null)
             {
-                txdata["txnMeta"] = doc.TxnMeta;
+                txdata["txnMeta"] = NormalizeToJsonElement(doc.TxnMeta);
             }
 
             return txdata;
+        }
+
+        private JsonElement NormalizeToJsonElement(object value)
+        {
+            if (value is JsonElement jsonElement)
+            {
+                return jsonElement;
+            }
+
+            using var stream = new MemoryStream();
+            _nonStreamingTypeSerializer.Serialize(stream, value);
+
+            return stream.TryGetBuffer(out var buffer)
+                ? JsonSerializer.Deserialize<JsonElement>(buffer.AsSpan())
+                : JsonSerializer.Deserialize<JsonElement>(stream.ToArray());
         }
 
         private async Task SetAtrPendingIfFirstMutation(IRequestSpan? parentSpan)
@@ -670,6 +690,7 @@ namespace Couchbase.Client.Transactions
         private async Task<TransactionGetResult> CreateStagedReplace(TransactionGetResult doc, object content,
             string opId, bool accessDeleted, IRequestSpan? parentSpan, ITypeTranscoder? transcoder, TimeSpan? expiry)
         {
+            DateTimeOffset? absoluteExpiry = expiry is { } e ? TransactionExpiry.ToAbsolute(e, DateTimeOffset.UtcNow) : null;
             using var traceSpan = TraceSpan(parent: parentSpan);
             _ = _atr ?? throw new ArgumentNullException(nameof(_atr), "ATR should have already been initialized");
             try
@@ -677,10 +698,10 @@ namespace Couchbase.Client.Transactions
                 try
                 {
                     await _testHooks.BeforeStagedReplace(this, doc.Id).CAF();
-                    var contentWrapper = new JObjectContentWrapper(content, transcoder);
+                    var contentWrapper = new TranscodedContentWrapper(content, transcoder ?? _defaultUserTranscoder);
                     bool isTombstone = doc.Cas == 0;
                     (var updatedCas, var mutationToken) =
-                        await _docs.MutateStagedReplace(doc, contentWrapper, opId, _atr, accessDeleted, expiry).CAF();
+                        await _docs.MutateStagedReplace(doc, contentWrapper, opId, _atr, accessDeleted, absoluteExpiry).CAF();
                     Logger.LogDebug(
                         "{method} for {redactedId}, attemptId={attemptId}, preCase={preCas}, postCas={postCas}, accessDeleted={accessDeleted}",
                         nameof(CreateStagedReplace), Redactor.UserData(doc.Id), AttemptId, doc.Cas, updatedCas,
@@ -695,17 +716,20 @@ namespace Couchbase.Client.Transactions
                         _stagedMutations.Remove(stagedOld);
                     }
 
+                    // Keep the bytes that were staged, not the caller's object: the commit must
+                    // write exactly what was staged, even if the caller changes the object later.
+                    var stagedBytes = contentWrapper.ContentAs<ReadOnlyMemory<byte>>();
                     if (stagedOld?.Type == StagedMutationType.Insert)
                     {
                         // If doc is already in stagedMutations as an INSERT or INSERT_SHADOW, then remove that, and add this op as a new INSERT or INSERT_SHADOW(depending on what was replaced).
-                        _stagedMutations.Add(new StagedMutation(doc, content, contentWrapper.Flags, StagedMutationType.Insert,
-                            mutationToken, expiry));
+                        _stagedMutations.Add(new StagedMutation(doc, stagedBytes, contentWrapper.Flags, StagedMutationType.Insert,
+                            mutationToken, absoluteExpiry));
                     }
                     else
                     {
                         // If doc is already in stagedMutations as a REPLACE, then overwrite it.
                         _stagedMutations.Add(
-                            new StagedMutation(doc, content, contentWrapper.Flags, StagedMutationType.Replace, mutationToken, expiry));
+                            new StagedMutation(doc, stagedBytes, contentWrapper.Flags, StagedMutationType.Replace, mutationToken, absoluteExpiry));
                     }
 
                     return TransactionGetResult.FromInsert(
@@ -782,7 +806,7 @@ namespace Couchbase.Client.Transactions
             var stagedOld = _stagedMutations.Find(collection, id);
             if (stagedOld?.Type == StagedMutationType.Insert || stagedOld?.Type == StagedMutationType.Replace)
             {
-                Logger.LogDebug("{id} already staged, raising DocumentExistsExceptin", id);
+                Logger.LogDebug("{id} already staged, raising DocumentExistsException", Redactor.UserData(id));
                 throw new DocumentExistsException();
             }
 
@@ -816,7 +840,7 @@ namespace Couchbase.Client.Transactions
                 using var queryResult = await QueryWrapper<QueryInsertResult>(0, _queryContextScope, "EXECUTE __insert",
                     options: queryOptions,
                     hookPoint: DefaultTestHooks.HOOK_QUERY_KV_INSERT,
-                    txdata: JObject.FromObject(new { kv = true }),
+                    txdata: new { kv = true },
                     parentSpan: traceSpan.Item).CAF();
 
                 var firstResult = await queryResult.FirstOrDefaultAsync().CAF();
@@ -825,7 +849,7 @@ namespace Couchbase.Client.Transactions
                     throw new DocumentExistsException();
                 }
 
-                var getResult = TransactionGetResult.FromQueryInsert(collection, id, content, firstResult);
+                var getResult = TransactionGetResult.FromQueryInsert(collection, id, content, firstResult, _defaultUserTranscoder);
                 return getResult;
 
             }
@@ -852,10 +876,14 @@ namespace Couchbase.Client.Transactions
             object content, string opId, ulong? cas = null, IRequestSpan? parentSpan = null,
             ITypeTranscoder? transcoder = null, TimeSpan? expiry = null)
         {
+            DateTimeOffset? absoluteExpiry = expiry is { } e ? TransactionExpiry.ToAbsolute(e, DateTimeOffset.UtcNow) : null;
             using var traceSpan = TraceSpan(parent: parentSpan);
             try
             {
                 bool isTombstone = cas == null;
+                // Declared outside the retry loop so the ambiguity-resolution path below can
+                // record the bytes that an earlier attempt staged.
+                ReadOnlyMemory<byte>? byteContent = null;
                 var result = await RepeatUntilSuccessOrThrow<TransactionGetResult?>(async () =>
                 {
                     try
@@ -866,12 +894,10 @@ namespace Couchbase.Client.Transactions
                         ErrorIfExpiredAndNotInExpiryOvertimeMode(DefaultTestHooks.HOOK_CREATE_STAGED_INSERT, id);
 
                         await _testHooks.BeforeStagedInsert(this, id).CAF();
-                        var contentWrapper = new JObjectContentWrapper(content, transcoder);
-                        byte[]? byteContent = contentWrapper.ContentAs<byte[]>();
-                        if (byteContent == null)
-                            throw new InvalidArgumentException("couldn't convert content to byte[]");
+                        var contentWrapper = new TranscodedContentWrapper(content, transcoder ?? _defaultUserTranscoder);
+                        byteContent = contentWrapper.ContentAs<ReadOnlyMemory<byte>>();
                         (var updatedCas, var mutationToken) =
-                            await _docs.MutateStagedInsert(collection, id, contentWrapper, opId, _atr!, cas, expiry).CAF();
+                            await _docs.MutateStagedInsert(collection, id, contentWrapper, opId, _atr!, cas, absoluteExpiry).CAF();
                         Logger.LogDebug(
                             "{method} for {redactedId}, attemptId={attemptId}, preCas={preCas}, postCas={postCas}, opId={opId}",
                             nameof(CreateStagedInsert), Redactor.UserData(id), AttemptId, cas, updatedCas, opId);
@@ -893,7 +919,7 @@ namespace Couchbase.Client.Transactions
                         await _testHooks.AfterStagedInsertComplete(this, id).CAF();
 
                         var stagedMutation = new StagedMutation(getResult, byteContent, contentWrapper.Flags, StagedMutationType.Insert,
-                            mutationToken, expiry);
+                            mutationToken, absoluteExpiry);
                         _stagedMutations.Add(stagedMutation);
 
                         return (RepeatAction.NoRepeat, getResult);
@@ -949,7 +975,7 @@ namespace Couchbase.Client.Transactions
                                                     docWithMeta.GetPostTransactionResult();
                                                 var stagedMutation =
                                                     new StagedMutation(docAlreadyExistsResult,
-                                                        content, docAlreadyExistsResult.Flags, StagedMutationType.Insert, null, expiry);
+                                                        byteContent, docAlreadyExistsResult.Flags, StagedMutationType.Insert, null, absoluteExpiry);
                                                 _stagedMutations.Add(stagedMutation);
                                                 return (RepeatAction.NoRepeat,
                                                     RepeatAction.NoRepeat);
@@ -1086,8 +1112,8 @@ namespace Couchbase.Client.Transactions
                         var tRemaining = tc - tElapsed;
                         var exp = (ulong)Math.Max(Math.Min(tRemaining.TotalMilliseconds, tc.TotalMilliseconds), 0);
                         await _atr.MutateAtrPending(exp, docDurability).CAF();
-                        Logger?.LogDebug(
-                            $"{nameof(SetAtrPending)} for {Redactor.UserData(_atr.FullPath)} (attempt={AttemptId})");
+                        Logger?.LogDebug("{method} for {atr} (attempt={attemptId})", nameof(SetAtrPending),
+                            Redactor.UserData(_atr.FullPath), AttemptId);
                         await _testHooks.AfterAtrPending(this).CAF();
                         AttemptState = AttemptStates.PENDING;
                         return RepeatAction.NoRepeat;
@@ -1219,8 +1245,8 @@ namespace Couchbase.Client.Transactions
                 {
                     await _testHooks.BeforeStagedRemove(this, doc.Id).CAF();
                     (var updatedCas, var mutationToken) = await _docs.MutateStagedRemove(doc, _atr!).CAF();
-                    Logger?.LogDebug(
-                        $"{nameof(CreateStagedRemove)} for {Redactor.UserData(doc.Id)}, attemptId={AttemptId}, preCas={doc.Cas}, postCas={updatedCas}");
+                    Logger?.LogDebug("{method} for {id}, attemptId={attemptId}, preCas={preCas}, postCas={postCas}",
+                        nameof(CreateStagedRemove), Redactor.UserData(doc.Id), AttemptId, doc.Cas, updatedCas);
                     await _testHooks.AfterStagedRemoveComplete(this, doc.Id).CAF();
 
                     doc.Cas = updatedCas;
@@ -1402,8 +1428,8 @@ namespace Couchbase.Client.Transactions
             {
                 await _testHooks.BeforeAtrComplete(this).CAF();
                 await _atr!.MutateAtrComplete().CAF();
-                Logger?.LogDebug(
-                    $"{nameof(SetAtrComplete)} for {Redactor.UserData(_atr.FullPath)} (attempt={AttemptId})");
+                Logger?.LogDebug("{method} for {atr} (attempt={attemptId})", nameof(SetAtrComplete),
+                    Redactor.UserData(_atr.FullPath), AttemptId);
                 await _testHooks.AfterAtrComplete(this).CAF();
                 AttemptState = AttemptStates.COMPLETED;
                 UnstagingComplete = true;
@@ -1446,12 +1472,12 @@ namespace Couchbase.Client.Transactions
                         await UnstageRemove(sm).CAF();
                         break;
                     case StagedMutationType.Insert:
-                        await UnstageInsertOrReplace(sm, cas, content, insertMode: true,
+                        await UnstageInsertOrReplace(sm, cas, content ?? throw new InvalidOperationException("A staged insert has no content."), insertMode: true,
                                 ambiguityResolutionMode: false)
                             .CAF();
                         break;
                     case StagedMutationType.Replace:
-                        await UnstageInsertOrReplace(sm, cas, content, insertMode: false,
+                        await UnstageInsertOrReplace(sm, cas, content ?? throw new InvalidOperationException("A staged replace has no content."), insertMode: false,
                             ambiguityResolutionMode: false).CAF();
                         break;
                     default:
@@ -1511,7 +1537,7 @@ namespace Couchbase.Client.Transactions
             await _testHooks.AfterDocRemovedPostRetry(this, sm.Doc.Id).CAF();
         }
 
-        private Task<(ulong cas, object? content)> FetchIfNeededBeforeUnstage(StagedMutation sm)
+        private Task<(ulong cas, ReadOnlyMemory<byte>? content)> FetchIfNeededBeforeUnstage(StagedMutation sm)
         {
             // https://hackmd.io/Eaf20XhtRhi8aGEn_xIH8A#FetchIfNeededBeforeUnstage
             // TODO: consider implementing ExtMemoryOptUnstaging mode
@@ -1521,7 +1547,7 @@ namespace Couchbase.Client.Transactions
 
 
 
-        private async Task UnstageInsertOrReplace(StagedMutation sm, ulong cas, object content, bool insertMode = false,
+        private async Task UnstageInsertOrReplace(StagedMutation sm, ulong cas, ReadOnlyMemory<byte> content, bool insertMode = false,
             bool ambiguityResolutionMode = false, IRequestSpan? parentSpan = null)
         {
             using var traceSpan = TraceSpan(parent: parentSpan);
@@ -1540,7 +1566,7 @@ namespace Couchbase.Client.Transactions
 
                     await _testHooks.BeforeDocCommitted(this, sm.Doc.Id).CAF();
                     var (updatedCas, mutationToken) = await _docs
-                        .UnstageInsertOrReplace(sm.Doc.Collection, sm.Doc.Id, cas, content, insertMode, sm.Flags ?? new Flags(), sm.Expiry).CAF();
+                        .UnstageInsertOrReplace(sm.Doc.Collection, sm.Doc.Id, cas, content, insertMode, sm.Flags ?? Flags.JsonCommonFlags, sm.Expiry).CAF();
                     Logger.LogInformation(
                         "Unstaged mutation successfully on {redactedId}, attempt={attemptId}, insertMode={insertMode}, ambiguityResolutionMode={ambiguityResolutionMode}, preCas={cas}, postCas={updatedCas}",
                         Redactor.UserData(sm.Doc.FullyQualifiedId),
@@ -1586,7 +1612,7 @@ namespace Couchbase.Client.Transactions
                             return returnVal;
                         case ErrorClass.FailDocNotFound:
                             // TODO: publish IllegalDocumentState event to the application.
-                            Logger?.LogError("IllegalDocumentState: " + triaged.ec);
+                            Logger?.LogError("IllegalDocumentState: {errorClass}", triaged.ec);
                             insertMode = true;
                             return RepeatAction.RepeatWithDelay;
                         case ErrorClass.FailDocAlreadyExists:
@@ -2229,7 +2255,23 @@ namespace Couchbase.Client.Transactions
 
             // quick check without taking a lock
             if (_atr != null) return;
-            await _attemptLock.WaitAsync().CAF();
+
+            // Bound the wait by the attempt's own remaining budget - not KeyValueTimeout, which is
+            // unset by default and unrelated to this lock - so a stuck holder can't block this waiter
+            // past the transaction's own expiry.
+            var lockTimeout = _overallContext.RemainingUntilExpiration;
+            if (lockTimeout < TimeSpan.Zero) lockTimeout = TimeSpan.Zero;
+            if (!await _attemptLock.WaitAsync(lockTimeout).CAF())
+            {
+                // We waited the entire remaining transaction budget, so we're expired - no need to
+                // re-check via CheckExpiryAndThrow.
+                _expirationOvertimeMode = true;
+                throw CreateError(this, ErrorClass.FailExpiry)
+                    .Cause(new AttemptExpiredException(this,
+                        $"Expired after {lockTimeout} waiting to initialize the ATR"))
+                    .RaiseException(TransactionOperationFailedException.FinalError.TransactionExpired)
+                    .Build();
+            }
             try
             {
                 // TODO: AtrRepository should be built via factory to actually support mocking.
@@ -2381,8 +2423,9 @@ namespace Couchbase.Client.Transactions
 
                 if (otherAtrCollection == null)
                 {
-                    // we couldn't get the ATR collection, which means that the entry was bad
-                    // --OR-- the bucket/collection/scope was deleted/locked/rebalanced
+                    // The document's ATR reference has no bucket or collection name, so its
+                    // transaction metadata is malformed. A dropped bucket throws above, and a
+                    // dropped collection fails the lookup below; neither reaches this branch.
                     throw CreateError(this, ErrorClass.FailHard)
                         .Cause(new Exception(
                             $"ATR entry '{Redactor.UserData(gr?.TransactionXattrs?.AtrRef?.ToString())}' could not be read.",
@@ -2394,7 +2437,7 @@ namespace Couchbase.Client.Transactions
                 txn.ValidateMinimum();
                 AtrEntry? otherAtr = _atr == null
                     ? await AtrRepository.FindEntryForTransaction(otherAtrCollection, txn.AtrRef!.Id!,
-                        txn.Id!.AttemptId!, _config.KeyValueTimeout).CAF()
+                        txn.Id!.AttemptId!, _config.KeyValueTimeout, Logger).CAF()
                     : await _atr.FindEntryForTransaction(otherAtrCollection, txn.AtrRef!.Id!, txn.Id?.AttemptId).CAF();
 
                 if (otherAtr == null)
@@ -2487,8 +2530,8 @@ namespace Couchbase.Client.Transactions
             )
         {
             using var traceSpan = TraceSpan(parent: parentSpan);
-            traceSpan.Item?.SetAttribute("db.statement", statement)
-                          ?.SetAttribute("db.couchbase.transactions.tximplicit", txImplicit);
+            traceSpan.Item?.WithStatement(statement, options.HasParameters)
+                          .SetAttribute("db.couchbase.transactions.tximplicit", txImplicit);
 
             Logger.LogDebug("[{attemptId}] Executing Query: {hookPoint}: {txdata}", AttemptId, hookPoint, Redactor.UserData(txdata?.ToString()));
 
@@ -2515,15 +2558,15 @@ namespace Couchbase.Client.Transactions
 
             if (txdata != null)
             {
-                options = options.Raw("txdata", txdata);
+                options = options.RawWithSerializer("txdata", txdata, Transactions.MetadataSerializer);
             }
 
             if (txImplicit)
             {
                 options = options.Raw("tximplicit", true);
-                var txdataSingleQuery = CreateBeginWorkTxData().ToDictionary();
+                var txdataSingleQuery = CreateBeginWorkTxData();
                 options = InitializeBeginWorkQueryOptions(options);
-                options = options.Raw("txdata", txdataSingleQuery);
+                options = options.RawWithSerializer("txdata", txdataSingleQuery, Transactions.MetadataSerializer);
             }
 
             options = options.Metrics(true);
@@ -2631,7 +2674,7 @@ namespace Couchbase.Client.Transactions
 
             var expiresSoon = _overallContext.RemainingUntilExpiration < ExpiryThreshold;
             var docIdForHook = string.IsNullOrEmpty(statement) ? expiresSoon.ToString() : statement;
-            if (HasExpiredClientSide(docId: docIdForHook, hookPoint: hookPoint))
+            if (HasExpiredClientSide(docId: docIdForHook, hookPoint: hookPoint) || expiresSoon)
             {
                 Logger.LogInformation("transaction has expired in stage '{stage}' remaining={remaining} threshold={threshold}",
                     hookPoint, _overallContext.RemainingUntilExpiration.TotalMilliseconds, ExpiryThreshold.TotalMilliseconds);
@@ -2688,6 +2731,7 @@ namespace Couchbase.Client.Transactions
                                 return CreateError(this, ErrorClass.FailExpiry)
                                     .Cause(new AttemptExpiredException(this, "expired during query", err))
                                     .RaiseException(TransactionOperationFailedException.FinalError.TransactionExpired)
+                                    .DoNotRollbackAttempt()
                                     .Build();
                             case 17012: // Duplicate key
                                 return new DocumentExistsException(qec);
@@ -2697,23 +2741,21 @@ namespace Couchbase.Client.Transactions
                                 return new CasMismatchException(qec);
                         }
 
-                        if (chosenError.AdditionalData != null && chosenError.AdditionalData.TryGetValue("cause", out var causeObj))
+                        // The query error 'cause' (retry/rollback/raise hints) is transaction-protocol data.
+                        // It is deserialized into a typed property on Query.Error by whichever serializer the
+                        // cluster uses (Newtonsoft or System.Text.Json), so this code no longer depends on the
+                        // runtime JSON representation of that node - the coupling that regressed in NCBC-4036.
+                        var errorCause = chosenError.Cause;
+                        if (errorCause != null)
                         {
-                            var errorCause = causeObj switch
-                            {
-                                JToken jToken => jToken.ToObject<QueryErrorCause>(),
-                                JsonElement jsonElement => jsonElement.Deserialize(DataModelSerializerContext.Default.QueryErrorCause),
-                                _ => new QueryErrorCause(null, null, null, null)
-                            };
-
                             Logger.LogWarning("query code={code} cause={cause} raise={raise}",
                                 code,
-                                Redactor.UserData(errorCause?.cause ?? string.Empty),
-                                errorCause?.raise ?? string.Empty
+                                Redactor.UserData(errorCause.cause ?? string.Empty),
+                                errorCause.raise ?? string.Empty
                             );
 
                             var builder = CreateError(this, ErrorClass.FailOther, err);
-                            TransactionOperationFailedException.FinalError toRaise = errorCause?.raise switch
+                            TransactionOperationFailedException.FinalError toRaise = errorCause.raise switch
                             {
                                 "failed_post_commit" => TransactionOperationFailedException.FinalError.TransactionFailedPostCommit,
                                 "commit_ambiguous" => TransactionOperationFailedException.FinalError.TransactionCommitAmbiguous,
@@ -2789,7 +2831,7 @@ namespace Couchbase.Client.Transactions
                     hookPoint: DefaultTestHooks.HOOK_QUERY_BEGIN_WORK,
                     isBeginWork: true,
                     existingErrorCheck: true,
-                    txdata: txdata.ToDictionary(),
+                    txdata: txdata,
                     parentSpan: traceSpan.Item
                 ).CAF();
 
@@ -2806,7 +2848,7 @@ namespace Couchbase.Client.Transactions
                     }
                     else
                     {
-                        Logger.LogDebug(result.ToString());
+                        Logger.LogDebug("BEGIN WORK returned {result}", result);
                     }
                 }
             }

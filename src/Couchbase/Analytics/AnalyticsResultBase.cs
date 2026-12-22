@@ -5,6 +5,8 @@ using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Exceptions;
+using Couchbase.Core.Exceptions.Analytics;
+using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.Retry;
 using Couchbase.Query;
 using Couchbase.Utils;
@@ -83,9 +85,31 @@ namespace Couchbase.Analytics
             }
         }
 
-        public RetryReason RetryReason { get; protected set; } = RetryReason.NoRetry;
+        public RetryReason RetryReason { get; internal set; } = RetryReason.NoRetry;
 
         public Exception? NoRetryException { get; set; }
+
+        /// <summary>
+        /// Counts an error that arrives while the application reads the rows (RFC 0087), or null to count none.
+        /// </summary>
+        internal ICouchbaseHttpClientFactory? Stats { get; set; }
+
+        /// <summary>
+        /// Makes the error context for errors that come after the rows, or null when nothing set it.
+        /// </summary>
+        internal Func<AnalyticsErrorContext>? ErrorContextFactory { get; set; }
+
+        /// <summary>
+        /// Throws the errors that came with the response, if it has any (RFC 0058).
+        /// </summary>
+        internal void ThrowIfErrors()
+        {
+            if (Errors.Count > 0)
+            {
+                throw AnalyticsClient.CreateExceptionForError(this,
+                    ErrorContextFactory?.Invoke() ?? new AnalyticsErrorContext { HttpStatus = HttpStatusCode, Errors = Errors });
+            }
+        }
 
         /// <summary>
         /// Initializes the reader, and reads all attributes until result rows are encountered.

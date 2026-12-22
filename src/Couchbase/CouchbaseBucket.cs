@@ -4,17 +4,18 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.DI;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.KeyValue;
+using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Operations;
 using Couchbase.Core.IO.Operations.Collections;
 using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
 using Couchbase.Core.Sharding;
+using Couchbase.Core.Utils;
 using Couchbase.KeyValue;
 using Couchbase.KeyValue.RangeScan;
 using Couchbase.Management.Collections;
@@ -31,34 +32,53 @@ namespace Couchbase
     internal sealed class CouchbaseBucket : BucketBase
     {
         private readonly IVBucketKeyMapperFactory _vBucketKeyMapperFactory;
+#pragma warning disable CS0618 // Type or member is obsolete
         private readonly LazyService<IViewClient> _viewClientLazy;
+#pragma warning restore CS0618 // Type or member is obsolete
+#pragma warning disable CS0618 // Type or member is obsolete
         private readonly LazyService<IViewIndexManagerFactory> _viewManagerLazy;
+#pragma warning restore CS0618 // Type or member is obsolete
         private readonly LazyService<ICollectionManagerFactory> _collectionManagerLazy;
         private readonly SemaphoreSlim _configMutex = new(1, 1);
+        private readonly TimeProvider _timeProvider;
 
         // It isn't imperative that race conditions accessing these fields the first time must
         // always return the same singleton. In the unlikely event two threads access them the
         // first time simultaneously one may receive a temporary extra instance but that's okay.
+#pragma warning disable CS0618 // Type or member is obsolete
         private IViewIndexManager? _viewIndexManager;
+#pragma warning restore CS0618 // Type or member is obsolete
         private ICouchbaseCollectionManager? _collectionManager;
 
-        private readonly ConfigPushHandler _configPushHandler;
         private volatile int _disposed;
-        private readonly object _currentConfigLock = new();
 
         internal CouchbaseBucket(string name, ClusterContext context, IScopeFactory scopeFactory, IRetryOrchestrator retryOrchestrator,
-            IVBucketKeyMapperFactory vBucketKeyMapperFactory, ILogger<CouchbaseBucket> logger, TypedRedactor redactor, IBootstrapperFactory bootstrapperFactory,
-            IRequestTracer tracer, IOperationConfigurator operationConfigurator, IRetryStrategy retryStrategy, BucketConfig config, IConfigPushHandlerFactory configPushHandlerFactory)
-            : base(name, context, scopeFactory, retryOrchestrator, logger, redactor, bootstrapperFactory, tracer, operationConfigurator, retryStrategy, config)
+            IVBucketKeyMapperFactory vBucketKeyMapperFactory, ILogger<CouchbaseBucket> logger, Redactor redactor,
+            IRequestTracer tracer, IOperationConfigurator operationConfigurator, IRetryStrategy retryStrategy, BucketConfig config, IConfigRefresherFactory configRefresherFactory)
+            : base(name, context, scopeFactory, retryOrchestrator, logger, redactor, tracer, operationConfigurator, retryStrategy, config)
         {
             _vBucketKeyMapperFactory = vBucketKeyMapperFactory ?? throw new ArgumentNullException(nameof(vBucketKeyMapperFactory));
 
+#pragma warning disable CS0618 // Type or member is obsolete
             _viewClientLazy = new LazyService<IViewClient>(context.ServiceProvider);
+#pragma warning restore CS0618 // Type or member is obsolete
+#pragma warning disable CS0618 // Type or member is obsolete
             _viewManagerLazy = new LazyService<IViewIndexManagerFactory>(context.ServiceProvider);
+#pragma warning restore CS0618 // Type or member is obsolete
             _collectionManagerLazy = new LazyService<ICollectionManagerFactory>(context.ServiceProvider);
-            _configPushHandler = configPushHandlerFactory.Create(this, Context);
+            _timeProvider = context.ServiceProvider.GetRequiredService<TimeProvider>();
+            ConfigRefresher = configRefresherFactory.CreateBucketRefresher(this);
         }
 
+        /// <summary>
+        /// Keeps <see cref="BucketBase.CurrentConfig"/> up to date over KV.
+        /// </summary>
+        internal BucketConfigRefresher ConfigRefresher { get; }
+
+        /// <inheritdoc />
+        internal override BucketConfigRefresher? Refresher => ConfigRefresher;
+
+        [Obsolete("The View service has been deprecated use the Query service instead.")]
         public override IViewIndexManager ViewIndexes =>
             _viewIndexManager ??= _viewManagerLazy.GetValueOrThrow().Create(Name);
 
@@ -67,139 +87,119 @@ namespace Couchbase
         /// </summary>
         /// <remarks>Volatile</remarks>
         public override ICouchbaseCollectionManager Collections =>
-            _collectionManager ??= _collectionManagerLazy.GetValueOrThrow().Create(Name, this.CurrentConfig);
+            _collectionManager ??= _collectionManagerLazy.GetValueOrThrow().Create(this);
 
-        private BucketConfig _tempConfig = new ();
         public override async Task ConfigUpdatedAsync(BucketConfig newConfig)
         {
-            if (!string.Equals(newConfig.Name, this.Name, StringComparison.InvariantCulture))
+            // Drop configs of other buckets, and versions that are not newer, before waiting on the mutex.
+            if (!newConfig.HasConfigChanges(CurrentConfig, Name))
             {
                 return;
             }
 
-            var shouldPublish = false;
-            lock (_currentConfigLock)
+            // Before 7.6.2 the server can send the config of a new bucket before it has a vbucket map (MB-60405).
+            // Keep the current config and key mapper. The next config has the map.
+            if (!newConfig.HasVBucketMap())
             {
-                if (newConfig.ConfigVersion > _tempConfig.ConfigVersion)
-                {
-                    Logger.LogDebug("New config {NewConfig} > tempConfig {TempConfig}",
-                        newConfig.ConfigVersion, _tempConfig.ConfigVersion);
-
-                    _tempConfig = newConfig;
-                    shouldPublish = true;
-                }
+                Logger.LogInformation(LoggingEvents.ConfigEvent,
+                    "Encountered bucket config with empty VBucketMap for rev#{revision} on {bucketName}, dropping it",
+                    newConfig.ConfigVersion, Name);
+                return;
             }
 
-            if (shouldPublish)
+            using var cts = _timeProvider.CreateCancellationTokenSource(Context.ClusterOptions.ConfigUpdatingTimeout);
+            await _configMutex.WaitAsync(cts.Token).ConfigureAwait(false);
+            try
             {
-                using var cts = new CancellationTokenSource(Context.ClusterOptions.ConfigUpdatingTimeout);
-                await _configMutex.WaitAsync(cts.Token).ConfigureAwait(false);
-                try
+                // Another call can apply a config while this one waits, so this check decides.
+                var current = ConfigSnapshot;
+                if (!newConfig.HasConfigChanges(current.Config, Name))
                 {
-                    lock (_currentConfigLock)
+                    return;
+                }
+
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(
+                        "Processing cluster map for #rev{revision} on {bucketName} - old rev#{oldRevision}",
+                        newConfig.ConfigVersion, Name, current.Config?.ConfigVersion);
+                }
+
+                // Every accepted config updates the nodes, so no port or address change is missed.
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(LoggingEvents.ConfigEvent,
+                        "Updating cluster nodes for rev#{revision} on {bucketName}",
+                        newConfig.ConfigVersion, Name);
+                }
+                await Context.ProcessClusterMapAsync(this, newConfig).ConfigureAwait(false);
+
+                // The key mapper reads only the config, so a node change alone needs no new one.
+                IKeyMapper? newKeymapper = null;
+                if (newConfig.HasVBucketMapChanged(current.Config) || newConfig.IgnoreRev)
+                {
+                    if (Logger.IsEnabled(LogLevel.Debug))
                     {
-                        newConfig = _tempConfig;
+                        Logger.LogDebug(LoggingEvents.ConfigEvent,
+                            "Updating VB key mapper for rev#{revision} on {bucketName}",
+                            newConfig.ConfigVersion, Name);
                     }
 
-                    bool anyChanges = false;
-                    if (newConfig.ConfigVersion > CurrentConfig?.ConfigVersion)
-                    {
-                        IKeyMapper? newKeymapper = null;
-                        IEnumerable<IClusterNode>? newNodes = null;
-                        if (newConfig.HasConfigChanges(CurrentConfig, Name))
-                        {
-                            if (Logger.IsEnabled(LogLevel.Debug))
-                            {
-                                Logger.LogDebug(
-                                    "Processing cluster map for #rev{revision} on {bucketName} - old rev#{oldRevision}",
-                                    newConfig.ConfigVersion, Name, CurrentConfig?.ConfigVersion);
-
-                                Logger.LogDebug(JsonSerializer.Serialize(newConfig,
-                                    InternalSerializationContext.Default.BucketConfig!));
-                            }
-
-                            if (newConfig.HasClusterNodesChanged(CurrentConfig) || newConfig.IgnoreRev)
-                            {
-                                Logger.LogDebug(LoggingEvents.ConfigEvent,
-                                    "Updating cluster nodes for rev#{revision} on {bucketName}",
-                                    newConfig.ConfigVersion, Name);
-                                await Context.ProcessClusterMapAsync(this, newConfig).ConfigureAwait(false);
-                                newNodes = Context.GetNodes(Name);
-                                newKeymapper =
-                                    _vBucketKeyMapperFactory
-                                        .Create(newConfig); //force the new revision as were on a new config
-                                anyChanges = true;
-                            }
-                            else
-                            {
-                                if (newConfig.HasVBucketMapChanged(CurrentConfig, out var emptyVBucketMap) || newConfig.IgnoreRev)
-                                {
-                                    Logger.LogDebug(LoggingEvents.ConfigEvent,
-                                        "Updating VB key mapper for rev#{revision} on {bucketName}",
-                                        newConfig.ConfigVersion, Name);
-                                    newKeymapper = _vBucketKeyMapperFactory.Create(newConfig);
-                                    anyChanges = true;
-                                }
-
-                                if (emptyVBucketMap)
-                                {
-                                    Logger.LogInformation("Encountered bucket config with empty VBucketMap");
-                                }
-                            }
-                        }
-
-                        //only accept the latest version if the processing was successful
-                        if (anyChanges)
-                        {
-                            lock (_currentConfigLock)
-                            {
-                                if (newKeymapper is not null)
-                                {
-                                    KeyMapper = newKeymapper;
-                                }
-
-                                if (newNodes is not null)
-                                {
-                                    //update the local nodes collection
-                                    Nodes.Clear();
-                                    foreach (var clusterNode in newNodes)
-                                    {
-                                        Nodes.Add(clusterNode);
-                                    }
-                                }
-
-                                CurrentConfig = newConfig;
-                                Logger.LogDebug(LoggingEvents.ConfigEvent,
-                                    "Current revision for {bucketName} is rev#{revision}", Name,
-                                    CurrentConfig?.ConfigVersion);
-                            }
-                        }
-                        else
-                        {
-                            Logger.LogDebug(LoggingEvents.ConfigEvent, "BucketConfig processed, but no effective changes applied");
-                        }
-                    }
+                    newKeymapper = _vBucketKeyMapperFactory.Create(newConfig);
                 }
-                catch (Exception ex)
+
+                // Every accepted config is stored, also with the same nodes and map, for its rev, caps and server groups.
+                // It is stored last, so a failed apply keeps the old config and the same version is tried again.
+                // The key mapper of an unchanged vBucket server map stays valid for the new config.
+                ConfigSnapshot = new ConfigSnapshot(newConfig, newKeymapper ?? ConfigSnapshot.KeyMapper);
+                if (Logger.IsEnabled(LogLevel.Debug))
                 {
-                    Logger.LogError(LoggingEvents.ConfigEvent, "Error processing cluster map rev#{config}:{ex}",
-                        newConfig.ConfigVersion, ex);
+                    Logger.LogDebug(LoggingEvents.ConfigEvent,
+                        "Current revision for {bucketName} is rev#{revision}", Name,
+                        newConfig.ConfigVersion);
                 }
-                finally
+
+                // Only a new map can change the forward map, which sets the poll interval.
+                if (newKeymapper is not null)
                 {
-                    _configMutex.Release();
+                    ConfigRefresher.Reschedule();
                 }
             }
-            Logger.LogDebug(LoggingEvents.ConfigEvent,"The last pushed revision for {bucketName} is rev#{revision}", Name, CurrentConfig?.ConfigVersion);
+            catch (Exception ex)
+            {
+                Logger.LogError(LoggingEvents.ConfigEvent, ex, "Error processing cluster map rev#{config}",
+                    newConfig.ConfigVersion);
+            }
+            finally
+            {
+                _configMutex.Release();
+            }
+            if (Logger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.LogDebug(LoggingEvents.ConfigEvent, "The last pushed revision for {bucketName} is rev#{revision}",
+                    Name, CurrentConfig?.ConfigVersion);
+            }
         }
 
         public override async Task ForceConfigUpdateAsync()
         {
-            var configNode = Nodes.RandomOrDefault(static x => x.HasKv);
+            // A node with no connection fails the fetch at once, so it is the last choice.
+            var nodes = Nodes.Snapshot();
+            var configNode = nodes.RandomOrDefault(static x => x.HasKv && x.ConnectionPool.HasConnection())
+                             ?? nodes.RandomOrDefault(static x => x.HasKv);
             if (configNode is not null)
             {
-                var config = await configNode.GetClusterMap(CurrentConfig?.ConfigVersion).ConfigureAwait(false);
-                Context.PublishConfig(config);
+                try
+                {
+                    var config = await configNode.GetBucketConfig(CurrentConfig?.ConfigVersion).ConfigureAwait(false);
+                    Context.PublishConfig(config);
+                }
+                catch (Exception ex)
+                {
+                    // Best effort. The operation that asked for it goes on to its retry.
+                    Logger.LogDebug(LoggingEvents.ConfigEvent, ex, "Forcing a config update of {name} failed.",
+                        Redactor.MetaData(Name));
+                }
             }
         }
 
@@ -215,10 +215,9 @@ namespace Couchbase
         }
 
         /// <inheritdoc />
+        [Obsolete("The View service has been deprecated use the Query service instead.")]
         public override async Task<IViewResult<TKey, TValue>> ViewQueryAsync<TKey, TValue>(string designDocument, string viewName, ViewOptions? options = null)
         {
-            ThrowIfBootStrapFailed();
-
             options ??= new ViewOptions();
             // create old style query
             var query = new ViewQuery(GetViewUri().ToString())
@@ -263,6 +262,7 @@ namespace Couchbase
             query.Timeout = options.TimeoutValue ?? Context.ClusterOptions.ViewTimeout;
             query.Serializer = options.SerializerValue;
             query.RetryStrategy = options.RetryStrategyValue ?? RetryStrategy;
+            query.ExpectedErrorType = options.ExpectedErrorValue;
             query.RequestSpan(options.RequestSpanValue);
 
             if (options.ViewOrderingValue == ViewOrdering.Decesending)
@@ -293,28 +293,77 @@ namespace Couchbase
             return await RetryOrchestrator.RetryAsync(Func, query).ConfigureAwait(false);
         }
 
+        // Runs on every dispatch so a retry uses the latest vBucket map.
+        private short SelectReplica(GetReplicaStrategy strategy, VBucket vBucket, IOperation op)
+        {
+            try
+            {
+                return strategy.SelectReplica(vBucket.Replicas, vBucket.NumReplicas, vBucket.ServerCount);
+            }
+            catch (KeyValueException e) when (e.Context is null)
+            {
+                e.Context = new KeyValueErrorContext
+                {
+                    BucketName = Name,
+                    ClientContextId = op.Opaque.ToStringInvariant(),
+                    DocumentKey = op.Key,
+                    Status = ResponseStatus.None,
+                    CollectionName = op.CName,
+                    ScopeName = op.SName,
+                    OpCode = op.OpCode,
+                    DispatchedFrom = op.LastDispatchedFrom,
+                    DispatchedTo = op.LastDispatchedTo,
+                    RetryReasons = op.RetryReasons
+                };
+                throw;
+            }
+        }
+
         internal override async Task<ResponseStatus> SendAsync(IOperation op, CancellationTokenPair tokenPair)
         {
-            if (KeyMapper == null) ThrowHelper.ThrowInvalidOperationException($"Bucket {Name} is not bootstrapped.");
+            // One snapshot, so the config version stamped on the op is the one its key was mapped with.
+            var snapshot = ConfigSnapshot;
+            var keyMapper = snapshot.KeyMapper;
+            if (keyMapper == null) ThrowHelper.ThrowInvalidOperationException($"Bucket {Name} is not bootstrapped.");
 
             if (op.RequiresVBucketId)
             {
-                VBucket vBucket = MapVBucket(op);
+                VBucket vBucket = MapVBucket(keyMapper, op, snapshot.Config?.ConfigVersion);
 
-                var endPoint = op.ReplicaIdx != null && op.ReplicaIdx > -1
-                    ? vBucket.LocateReplica(op.ReplicaIdx.GetValueOrDefault())
-                    : vBucket.LocatePrimary();
+                HostEndpointWithPort? endPoint;
+                if (op.ReplicaStrategy is { } strategy)
+                {
+                    endPoint = vBucket.LocateReplica(SelectReplica(strategy, vBucket, op));
+                }
+                else if (op.ReplicaIdx is { } replicaNumber and >= 0)
+                {
+                    // With no node at that chain position the send throws below and the op is retried.
+                    var server = vBucket.ReplicaServerIndex(replicaNumber);
+                    endPoint = server >= 0 ? vBucket.LocateReplica(server) : null;
+                }
+                else
+                {
+                    endPoint = vBucket.LocatePrimary();
+                }
 
                 op.VBucketId = vBucket.Index;
-                op.ConfigVersion = CurrentConfig?.ConfigVersion;
+                op.ConfigVersion = snapshot.Config?.ConfigVersion;
 
-                Logger.LogDebug(
-                    "Mapping op {OpCode} to {Endpoint} for key {Key} and opaque {Opaque} using configVersion: {ConfigVersion}",
-                    op.OpCode, endPoint, op.Key, op.Opaque, vBucket.ToString());
+                if (Logger.IsEnabled(LogLevel.Debug))
+                {
+                    Logger.LogDebug(
+                        "Mapping op {OpCode} to {Endpoint} for key {Key} and opaque {Opaque} using configVersion: {ConfigVersion}",
+                        op.OpCode, Redactor.SystemData(endPoint), Redactor.OperationKey(op), op.Opaque, vBucket.ToString());
+                }
 
                 if (Nodes.TryGet(endPoint.GetValueOrDefault(), out var clusterNode))
                 {
-                    return await clusterNode.SendAsync(op, tokenPair).ConfigureAwait(false);
+                    var status = await clusterNode.SendAsync(op, tokenPair).ConfigureAwait(false);
+                    if (status == ResponseStatus.VBucketBelongsToAnotherServer)
+                    {
+                        op.NotMyVBucketConfigVersion = snapshot.Config?.ConfigVersion;
+                    }
+                    return status;
                 }
 
                 //We could not find a candidate node to send so put into the retry queue
@@ -327,7 +376,7 @@ namespace Couchbase
             if (op is GetCid getCid)
             {
                 var key = getCid.CoerceKey;
-                var vBucket = (VBucket)KeyMapper.MapKey(key);
+                var vBucket = (VBucket)keyMapper.MapKey(key);
                 var endPoint = vBucket.LocatePrimary();
 
                 if (Nodes.TryGet(endPoint.GetValueOrDefault(), out var clusterNode))
@@ -347,22 +396,32 @@ namespace Couchbase
                 throw new NodeNotAvailableException(
                     $"Cannot find a Couchbase Server node for executing {op.GetType()}.");
 
-            await node.SelectBucketAsync(Name, tokenPair).ConfigureAwait(false);
             return await node.SendAsync(op, tokenPair).ConfigureAwait(false);
         }
 
-        private VBucket MapVBucket(IOperation op)
+        private static VBucket MapVBucket(IKeyMapper keyMapper, IOperation op, ConfigVersion? configVersion)
         {
             if (!(op is IPreMappedVBucketOperation preMappedOp))
             {
                 // for normal, non-management ops, use the Key to lookup the VBucketId.
-                return (VBucket)KeyMapper!.MapKey(op.EncodedKey, op.WasNmvb());
+                var vBucket = (VBucket)keyMapper.MapKey(op.EncodedKey);
+
+                if (op.NotMyVBucketConfigVersion is { } refusedVersion)
+                {
+                    var forward = keyMapper is VBucketKeyMapper vkm && vkm.TryGetForwardVBucket(vBucket.Index, out var f)
+                        ? (VBucket)f
+                        : null;
+                    vBucket = NotMyVBucketRetry.Select(vBucket, forward, refusedVersion, configVersion,
+                        op.ReplicaStrategy, op.ReplicaIdx);
+                }
+
+                return vBucket;
             }
 
             if (preMappedOp.VBucketId.HasValue)
             {
                 // RangeScan ops do not have the Key set, so look up the vBucket directly from the ID
-                var vkm = (VBucketKeyMapper)KeyMapper!;
+                var vkm = (VBucketKeyMapper)keyMapper;
                 return (VBucket)vkm[preMappedOp.VBucketId.Value];
             }
 
@@ -373,76 +432,33 @@ namespace Couchbase
         {
             try
             {
-                Logger.LogInformation("Bootstrapping: server negotiation started for {name}.", Redactor.UserData(Name));
-                if (Context.ClusterOptions.HasNetworkResolution)
-                {
-                    //Network resolution determined at the GCCCP level
-#pragma warning disable CS8602 // Dereference of a possibly null reference.
-                    CurrentConfig.NetworkResolution = Context.ClusterOptions.EffectiveNetworkResolution;
-#pragma warning restore CS8602 // Dereference of a possibly null reference.
-                }
-                else
-                {
-                    //A non-GCCCP cluster
-#pragma warning disable CS8602 // Dereference of a possibly null reference.
-                    CurrentConfig.SetEffectiveNetworkResolution(Context.ClusterOptions);
-#pragma warning restore CS8602 // Dereference of a possibly null reference.
-                }
+                Logger.LogInformation("Bootstrapping: server negotiation started for {name}.", Redactor.MetaData(Name));
                 if (SupportsCollections)
                 {
                     Manifest = await node.GetManifest().ConfigureAwait(false);
                 }
 
-                await node.HelloHello().ConfigureAwait(false);
+                // Written without _configMutex. Nothing else applies a config yet: the bucket subscribes to the config
+                // handler after this method returns, its refresher starts at the end of it, and a rebootstrap reloads
+                // only the open buckets. A mutex would not make an earlier write safe either, as this older config
+                // would then replace a newer one.
+                var config = CurrentConfig!;
+                ConfigSnapshot = new ConfigSnapshot(config, _vBucketKeyMapperFactory.Create(config));
+                await Context.ProcessClusterMapAsync(this, config).ConfigureAwait(false);
 
-                KeyMapper = _vBucketKeyMapperFactory.Create(CurrentConfig);
+                // The first bucket config does not go through the config handler, so its cluster capabilities and
+                // labels are applied here, as it can be newer than the cluster config.
+                Context.BucketConfigUpdated(config);
 
-                Nodes.Add(node);
-                await Context.ProcessClusterMapAsync(this, CurrentConfig).ConfigureAwait(false);
-
-                var nodes = Context.GetNodes(Name);
-
-                //update the local nodes collection
-                lock (Nodes)
-                {
-                    foreach (var clusterNode in nodes)
-                    {
-                        if (!Nodes.TryGet(clusterNode.EndPoint, out _))
-                        {
-                            Nodes.Add(clusterNode);
-                        }
-                    }
-                }
-
-                ClearErrors();
-
-                Logger.LogInformation("Bootstrapping: server negotiation completed for {name}.", Redactor.UserData(Name));
+                Logger.LogInformation("Bootstrapping: server negotiation completed for {name}.",
+                    Redactor.MetaData(Name));
             }
-            catch (Exception e)
+            catch (CouchbaseException e) when (e.Context is KeyValueErrorContext {Status: ResponseStatus.NotSupported})
             {
-                if (e is CouchbaseException ce)
-                {
-                    if (ce.Context is KeyValueErrorContext {Status: ResponseStatus.NotSupported})
-                    {
-                        throw new NotSupportedException();
-                    }
-                }
-
-                CaptureException(e);
+                throw new NotSupportedException();
             }
 
-            //this needs to be started after bootstrapping has been attempted
-            Bootstrapper.Start(this);
-        }
-
-        public void ProcessConfigPush(ConfigVersion configVersion)
-        {
-            _configPushHandler.ProcessConfigPush(configVersion);
-        }
-
-        private void ClearErrors()
-        {
-            ((IBootstrappable)this).DeferredExceptions.Clear();
+            ConfigRefresher.Start();
         }
 
         public override void Dispose()
@@ -450,7 +466,7 @@ namespace Couchbase
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
                 base.Dispose();
-                _configPushHandler.Dispose();
+                ConfigRefresher.Dispose();
             }
         }
 

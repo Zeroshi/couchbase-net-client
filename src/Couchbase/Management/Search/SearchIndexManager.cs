@@ -1,4 +1,5 @@
 using System;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
@@ -6,6 +7,8 @@ using System.Text;
 using System.Threading.Tasks;
 using Couchbase.Core;
 using Couchbase.Core.Configuration.Server;
+using Couchbase.Core.Diagnostics.Metrics;
+using Couchbase.Core.Diagnostics.Metrics.AppTelemetry;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.Logging;
@@ -14,6 +17,7 @@ using Couchbase.Utils;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Couchbase.Core.Diagnostics.Tracing;
 
 #nullable enable
 
@@ -24,27 +28,39 @@ namespace Couchbase.Management.Search
         private readonly IServiceUriProvider _serviceUriProvider;
         private readonly ICouchbaseHttpClientFactory _httpClientFactory;
         private readonly ILogger<SearchIndexManager> _logger;
-        private readonly IRedactor _redactor;
+        private readonly Redactor _redactor;
         private readonly ClusterContext _context;
+        private readonly IRequestTracer _tracer;
 
         // TODO:  need to be able to reference global config to AssertBucketCap(ScopedSearchIndexes)
         public SearchIndexManager(IServiceUriProvider serviceUriProvider, ICouchbaseHttpClientFactory httpClientFactory,
-            ILogger<SearchIndexManager> logger, IRedactor redactor, ClusterContext context)
+            ILogger<SearchIndexManager> logger, Redactor redactor, ClusterContext context, IRequestTracer? tracer = null)
         {
             _serviceUriProvider = serviceUriProvider ?? throw new ArgumentNullException(nameof(serviceUriProvider));
             _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
             _context = context;
+            _tracer = tracer ?? NoopRequestTracer.Instance;
         }
 
         private Uri GetIndexUri(IScope? scope, string? indexName = null)
         {
             var searchUri = _serviceUriProvider.GetRandomSearchUri();
+            return BuildSearchIndexUri(searchUri, scope, indexName);
+        }
+
+        private Uri GetIndexUri(IClusterNode searchNode, IScope? scope, string? indexName = null)
+        {
+            return BuildSearchIndexUri(searchNode.SearchUri, scope, indexName);
+        }
+
+        private Uri BuildSearchIndexUri(Uri searchUri, IScope? scope, string? indexName = null)
+        {
             var path = "api/index";
             if (scope is not null)
             {
-                _context.GlobalConfig?.AssertClusterCap(ClusterCapabilities.SCOPED_SEARCH_INDEX);
+                _context.AssertClusterCap(ClusterCapabilities.SCOPED_SEARCH_INDEX);
                 path = $"api/bucket/{scope.Bucket.Name}/scope/{scope.Name}/index";
             }
 
@@ -106,24 +122,40 @@ namespace Couchbase.Management.Search
         public async Task AllowQueryingAsync(string indexName, AllowQueryingSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= AllowQueryingSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.AllowQuerying, options.RequestSpanValue)
+                .WithCommonTags();
+
             var baseUri = GetQueryControlUri(indexName, true, scope);
             _logger.LogInformation("Trying to allow querying for index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.AllowQuerying,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PostAsync(baseUri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to allow querying for index with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -131,24 +163,39 @@ namespace Couchbase.Management.Search
         public async Task DisallowQueryingAsync(string indexName, DisallowQueryingSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= DisallowQueryingSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.DisallowQuerying, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetQueryControlUri(indexName, false, scope);
             _logger.LogInformation("Trying to disallow querying for index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.DisallowQuerying,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PostAsync(baseUri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to disallow querying for index with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -156,24 +203,39 @@ namespace Couchbase.Management.Search
         public async Task DropIndexAsync(string indexName, DropSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= DropSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.DropIndex, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetIndexUri(scope, indexName);
             _logger.LogInformation("Trying to drop index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.DropIndex,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.DeleteAsync(baseUri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to drop index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -181,24 +243,37 @@ namespace Couchbase.Management.Search
         public async Task FreezePlanAsync(string indexName, FreezePlanSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= FreezePlanSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.FreezePlan, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetFreezeControlUri(indexName, true, scope);
             _logger.LogInformation("Trying to freeze index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.FreezePlan,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PostAsync(baseUri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to freeze index with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
                 throw;
             }
         }
@@ -206,25 +281,68 @@ namespace Couchbase.Management.Search
         public async Task<IEnumerable<SearchIndex>> GetAllIndexesAsync(GetAllSearchIndexesOptions? options = null, IScope? scope = null)
         {
             options ??= GetAllSearchIndexesOptions.Default;
-            var baseUri = GetIndexUri(scope);
+            var searchNode = _serviceUriProvider.GetRandomSearchNode();
+            var baseUri = GetIndexUri(searchNode, scope);
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.GetAllIndexes, options.RequestSpanValue)
+                .WithCommonTags();
             _logger.LogInformation("Trying to get all indexes - {baseUri}", _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
+            var requestStopwatch = LightweightStopwatch.StartNew();
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.GetAllIndexes,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.GetAsync(baseUri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
+                var operationElapsed = requestStopwatch.Elapsed;
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri).ConfigureAwait(false);
 
+                MetricTracker.AppTelemetry.TrackOperation(
+                    operationElapsed,
+                    searchNode.NodesAdapter?.CanonicalHostname,
+                    searchNode.NodesAdapter?.AlternateHostname,
+                    searchNode.NodeUuid,
+                    AppTelemetryServiceType.Search,
+                    AppTelemetryCounterType.Total);
+
                 var json = JObject.Parse(await result.Content.ReadAsStringAsync().ConfigureAwait(false));
-                return json["indexDefs"]!["indexDefs"]!.ToObject<Dictionary<string, SearchIndex>>()!.Values;
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
+
+                // The server returns JSON null for indexDefs when there are no indexes.
+                var indexDefs = (json["indexDefs"] as JObject)?["indexDefs"];
+                if (indexDefs is null || indexDefs.Type == JTokenType.Null)
+                {
+                    return [];
+                }
+
+                return indexDefs.ToObject<Dictionary<string, SearchIndex>>()!.Values;
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: true);
+                var operationElapsed = requestStopwatch.Elapsed;
+                MetricTracker.AppTelemetry.TrackError(
+                    AppTelemetryServiceType.Search,
+                    exception,
+                    options.TimeoutValue,
+                    operationElapsed,
+                    searchNode.NodesAdapter?.CanonicalHostname ?? searchNode.EndPoint.Host,
+                    searchNode.NodesAdapter?.AlternateHostname,
+                    searchNode.NodeUuid);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to get all indexes - {baseUri}", _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -232,27 +350,42 @@ namespace Couchbase.Management.Search
         public async Task<SearchIndex> GetIndexAsync(string indexName, GetSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= GetSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.GetIndex, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetIndexUri(scope, indexName);
             _logger.LogInformation("Trying to get index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.GetIndex,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.GetAsync(baseUri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
 
                 var json = JObject.Parse(await result.Content.ReadAsStringAsync().ConfigureAwait(false));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                 return json["indexDef"]!.ToObject<SearchIndex>()!;
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: true);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to get index with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -260,15 +393,23 @@ namespace Couchbase.Management.Search
         public async Task<int> GetIndexedDocumentsCountAsync(string indexName, GetSearchIndexDocumentCountOptions? options = null, IScope? scope = null)
         {
             options ??= GetSearchIndexDocumentCountOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.GetIndexedDocumentsCount, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetIndexedDocumentCountUri(indexName, scope);
             _logger.LogInformation("Trying to get index document count with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.GetIndexedDocumentsCount,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.GetAsync(baseUri, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
@@ -276,12 +417,19 @@ namespace Couchbase.Management.Search
 
                 var responseBody = await result.Content.ReadAsStringAsync().ConfigureAwait(false);
                 var jobj = JObject.Parse(responseBody);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
                 return jobj["count"]!.Value<int>();
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: true);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to get index document count with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -289,24 +437,39 @@ namespace Couchbase.Management.Search
         public async Task PauseIngestAsync(string indexName, PauseIngestSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= PauseIngestSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.PauseIngest, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetIngestControlUri(indexName, true, scope);
             _logger.LogInformation("Trying to pause ingest for index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.PauseIngest,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PostAsync(baseUri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to pause ingest for index with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -314,24 +477,39 @@ namespace Couchbase.Management.Search
         public async Task ResumeIngestAsync(string indexName, ResumeIngestSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= ResumeIngestSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.ResumeIngest, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetIngestControlUri(indexName, false, scope);
             _logger.LogInformation("Trying to resume ingest for index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.ResumeIngest,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PostAsync(baseUri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to resume ingest for index with name {indexName} - {baseUri}",
                     _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -339,24 +517,39 @@ namespace Couchbase.Management.Search
         public async Task UnfreezePlanAsync(string indexName, UnfreezePlanSearchIndexOptions? options = null, IScope? scope = null)
         {
             options ??= UnfreezePlanSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.UnfreezePlan, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetFreezeControlUri(indexName, false, scope);
             _logger.LogInformation("Trying to unfreeze index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.UnfreezePlan,
+                rootSpan);
             try
             {
-                using var httpClient = _httpClientFactory.Create();
+                rootSpan.WithRemoteAddress(baseUri);
+
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PostAsync(baseUri, null!, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri, indexName).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to unfreeze index with name {indexName} - {baseUri}",
                 _redactor.MetaData(indexName), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
@@ -366,31 +559,46 @@ namespace Couchbase.Management.Search
             CheckVectorSearchSupport(indexDefinition);
 
             options ??= UpsertSearchIndexOptions.Default;
+
+            using var rootSpan = _tracer.RequestSpan(OuterRequestSpans.ManagerSpan.Search.UpsertIndex, options.RequestSpanValue)
+                .WithCommonTags();
             var baseUri = GetIndexUri(scope, indexDefinition.Name);
             _logger.LogInformation("Trying to upsert index with name {indexDefinition.Name} - {baseUri}",
                 _redactor.MetaData(indexDefinition.Name), _redactor.SystemData(baseUri));
 
             using var cts = options.TokenValue.FallbackToTimeout(options.TimeoutValue);
 
+            using var tracker = MetricTracker.Management.StartOperation(
+                OuterRequestSpans.ManagerSpan.Search.UpsertIndex,
+                rootSpan);
             try
             {
+                rootSpan.WithRemoteAddress(baseUri);
+
                 var json = JsonConvert.SerializeObject(indexDefinition, Formatting.None);
                 var content = new StringContent(json, Encoding.UTF8, MediaType.Json);
-                using var httpClient = _httpClientFactory.Create();
+                using var httpClient = _httpClientFactory.Create(StatsService.Search);
                 var result = await httpClient.PutAsync(baseUri, content, cts.FallbackToToken(options.TokenValue)).ConfigureAwait(false);
 
                 //Handle any errors that may exist
                 await CheckStatusAndThrowIfErrorsAsync(result, baseUri).ConfigureAwait(false);
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Ok);
             }
             catch (Exception exception)
             {
+                _httpClientFactory.RecordError(StatsService.Search, exception, options.TokenValue, readOnly: false);
+                tracker.SetError(exception);
                 _logger.LogError(exception, "Failed to upsert index with name {indexDefinition.Name} - {baseUri}",
                     _redactor.MetaData(indexDefinition.Name), _redactor.SystemData(baseUri));
+
+                rootSpan.SetStatus(RequestSpanStatusCode.Error);
+
                 throw;
             }
         }
 
-        private static async Task CheckStatusAndThrowIfErrorsAsync(HttpResponseMessage  result, Uri uri, string? indexName = default)
+        private async Task CheckStatusAndThrowIfErrorsAsync(HttpResponseMessage  result, Uri uri, string? indexName = default)
         {
             if (!result.IsSuccessStatusCode)
             {
@@ -399,7 +607,7 @@ namespace Couchbase.Management.Search
                 {
                     HttpStatus = result.StatusCode,
                     Message = body,
-                    Statement = uri.ToString()
+                    Statement = _redactor.SystemDataString(uri.ToString())
                 };
 
                 if (result.StatusCode == HttpStatusCode.NotFound && indexName != null)
@@ -420,7 +628,7 @@ namespace Couchbase.Management.Search
         {
             if (ContainsVectorMappings(index))
             {
-                _context.GlobalConfig?.AssertClusterCap(ClusterCapabilities.VECTOR_SEARCH,
+                _context.AssertClusterCap(ClusterCapabilities.VECTOR_SEARCH,
                     "Indexes containing vector mappings are only available from Couchbase Server 7.6.0 and above, with at least one search node.");
             }
         }

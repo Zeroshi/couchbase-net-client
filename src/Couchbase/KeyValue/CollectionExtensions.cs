@@ -52,7 +52,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">The <see cref="LookupInOptions"/> to be passed into the server.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ITryLookupInResult"/> object with its DocumentExists property set; note that if false and
         /// ContentAs() is called, a <see cref="DocumentNotFoundException"/></returns>
@@ -73,7 +73,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ITryLookupInResult"/> object with its DocumentExists property set; note that if false and
         /// ContentAs() is called, a <see cref="DocumentNotFoundException"/></returns>
         public static async Task<ITryLookupInResult> TryLookupInAsync(this ICouchbaseCollection collection, string id, IEnumerable<LookupInSpec> specs)
@@ -130,7 +130,7 @@ namespace Couchbase.KeyValue
         /// ContentAs() is called, a <see cref="DocumentNotFoundException"/> will be thrown.</returns>
         public static async Task<ITryGetResult> TryGetAndLockAsync(this ICouchbaseCollection collection, string id, TimeSpan expires)
         {
-            var getResult = await collection.GetAndLockAsync(id,expires, GetAndLockOptionsPreferReturns).ConfigureAwait(false);
+            var getResult = await collection.GetAndLockAsync(id, expires, GetAndLockOptionsPreferReturns).ConfigureAwait(false);
             return new TryGetResult(getResult);
         }
 
@@ -151,7 +151,7 @@ namespace Couchbase.KeyValue
             configureOptions?.Invoke(options);
             options.PreferReturn = true;
 
-            var getResult = await collection.GetAndLockAsync(id,expires, GetAndLockOptionsPreferReturns).ConfigureAwait(false);
+            var getResult = await collection.GetAndLockAsync(id, expires, options).ConfigureAwait(false);
             return new TryGetResult(getResult);
         }
 
@@ -167,7 +167,7 @@ namespace Couchbase.KeyValue
         /// ContentAs() is called, a <see cref="DocumentNotFoundException"/> will be thrown.</returns>
         public static async Task<ITryGetResult> TryGetAndTouchAsync(this ICouchbaseCollection collection, string id, TimeSpan expires)
         {
-            var getResult = await collection.GetAndTouchAsync(id,expires, GetAndTouchOptionsPreferReturns).ConfigureAwait(false);
+            var getResult = await collection.GetAndTouchAsync(id, expires, GetAndTouchOptionsPreferReturns).ConfigureAwait(false);
             return new TryGetResult(getResult);
         }
 
@@ -187,7 +187,7 @@ namespace Couchbase.KeyValue
             configureOptions ??= GetAndTouchOptionsPreferReturns;
             configureOptions.PreferReturn = true;
 
-            var getResult = await collection.GetAndTouchAsync(id,expires, configureOptions).ConfigureAwait(false);
+            var getResult = await collection.GetAndTouchAsync(id, expires, configureOptions).ConfigureAwait(false);
             return new TryGetResult(getResult);
         }
 
@@ -208,7 +208,7 @@ namespace Couchbase.KeyValue
             configureOptions?.Invoke(options);
             options.PreferReturn = true;
 
-            var getResult = await collection.GetAndTouchAsync(id,expires, GetAndTouchOptionsPreferReturns).ConfigureAwait(false);
+            var getResult = await collection.GetAndTouchAsync(id, expires, options).ConfigureAwait(false);
             return new TryGetResult(getResult);
         }
 
@@ -227,7 +227,7 @@ namespace Couchbase.KeyValue
         public static async Task<ITryTouchResult> TryTouchAsync(this ICouchbaseCollection collection, string id,
             TimeSpan expiry, Action<TouchOptions> configureOptions)
         {
-            var options = TouchOptionsPreferReturns;
+            var options = new TouchOptions();
             configureOptions?.Invoke(options);
             options.PreferReturn = true;
 
@@ -255,7 +255,7 @@ namespace Couchbase.KeyValue
             return new TryTouchResult(options.Status, touchResult);
         }
 
-          /// <summary>
+        /// <summary>
         /// Given an id, replaces a document from the database. If the key is not found, a <see cref="ITryMutationResult"/>
         /// will be returned with the Exists property set to false; otherwise true. Any other failure will result in a
         /// thrown exception.
@@ -284,15 +284,15 @@ namespace Couchbase.KeyValue
         /// and false if the server returns KeyNotFound.</returns>
         public static async Task<ITryMutationResult> TryReplaceAsync<T>(this ICouchbaseCollection collection, string id, T content, Action<ReplaceOptions> configureOptions)
         {
-            var options = ReplaceOptionsPreferReturns;
+            var options = new ReplaceOptions();
             configureOptions?.Invoke(options);
             options.PreferReturn = true;
 
-            var result = await collection.ReplaceAsync(id, content, ReplaceOptionsPreferReturns).ConfigureAwait(false);
+            var result = await collection.ReplaceAsync(id, content, options).ConfigureAwait(false);
             return new TryMutationResult(result);
         }
 
-           /// <summary>
+        /// <summary>
         /// Given an id, removes a document from the database. If the key is not found, a <see cref="ITryRemoveResult"/>
         /// will be returned with the Exists property set to false; otherwise true. Any other failure will result in a
         /// thrown exception.
@@ -325,7 +325,7 @@ namespace Couchbase.KeyValue
         /// <param name="configureOptions">The <see cref="RemoveOptions"/> to be passed to the server.</param>
         /// <returns>A <see cref="ITryRemoveResult"/> with its DocumentExists property set to true if the document was removed
         /// and false if the server returns KeyNotFound.</returns>
-        public static async Task<ITryRemoveResult> TryRemoveAsync(this ICouchbaseCollection collection, string id, Action<RemoveOptions> configureOptions )
+        public static async Task<ITryRemoveResult> TryRemoveAsync(this ICouchbaseCollection collection, string id, Action<RemoveOptions> configureOptions)
         {
             var options = new RemoveOptions();
             configureOptions?.Invoke(options);
@@ -336,7 +336,7 @@ namespace Couchbase.KeyValue
             return new TryRemoveResult(options.Status);
         }
 
-                /// <summary>
+        /// <summary>
         /// Given an id, unlocks a document from the database. If the key is not found, a <see cref="ITryUnlockResult"/>
         /// will be returned with the Exists property set to false; otherwise true. Any other failure will result in a
         /// thrown exception.
@@ -354,8 +354,8 @@ namespace Couchbase.KeyValue
                 PreferReturn = true
             };
 
-           await collection.UnlockAsync(id, cas, options).ConfigureAwait(false);
-           return new TryUnlockResult(options.Status);
+            await collection.UnlockAsync(id, cas, options).ConfigureAwait(false);
+            return new TryUnlockResult(options.Status);
         }
 
         /// <summary>
@@ -446,6 +446,40 @@ namespace Couchbase.KeyValue
 
         #endregion
 
+        #region GetReplica
+
+        /// <summary>
+        /// Reads the document from a single replica chosen by the strategy. Only one request is sent.
+        /// </summary>
+        /// <param name="collection">Couchbase collection.</param>
+        /// <param name="id">The id of the document.</param>
+        /// <param name="strategy">Chooses which replica to read from.</param>
+        /// <returns>An asynchronous <see cref="Task"/> containing an <see cref="IGetReplicaResult"/>.</returns>
+        [InterfaceStability(Level.Uncommitted)]
+        public static Task<IGetReplicaResult> GetReplicaAsync(this ICouchbaseCollection collection, string id, GetReplicaStrategy strategy)
+        {
+            return collection.GetReplicaAsync(id, strategy, GetReplicaOptions.Default);
+        }
+
+        /// <summary>
+        /// Reads the document from a single replica chosen by the strategy. Only one request is sent.
+        /// </summary>
+        /// <param name="collection">Couchbase collection.</param>
+        /// <param name="id">The id of the document.</param>
+        /// <param name="strategy">Chooses which replica to read from.</param>
+        /// <param name="configureOptions">Optional parameters</param>
+        /// <returns>An asynchronous <see cref="Task"/> containing an <see cref="IGetReplicaResult"/>.</returns>
+        [InterfaceStability(Level.Uncommitted)]
+        public static Task<IGetReplicaResult> GetReplicaAsync(this ICouchbaseCollection collection, string id, GetReplicaStrategy strategy, Action<GetReplicaOptions> configureOptions)
+        {
+            var options = new GetReplicaOptions();
+            configureOptions(options);
+
+            return collection.GetReplicaAsync(id, strategy, options);
+        }
+
+        #endregion
+
         #region GetAllReplicas
 
         /// <summary>
@@ -455,6 +489,7 @@ namespace Couchbase.KeyValue
         /// <param name="id">The id of the document.</param>
         /// <param name="collection">Couchbase collection.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the JSON object or scalar encapsulated in a list of <see cref="IGetReplicaResult"/> API objects.</returns>
+        [Obsolete("Use GetAllReplicasStreamAsync instead. This overload will be removed in the next major version, and GetAllReplicasStreamAsync renamed to GetAllReplicasAsync.")]
         public static IEnumerable<Task<IGetReplicaResult>> GetAllReplicasAsync(this ICouchbaseCollection collection, string id)
         {
             return collection.GetAllReplicasAsync(id, GetAllReplicasOptions.Default);
@@ -468,12 +503,41 @@ namespace Couchbase.KeyValue
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="configureOptions">Optional parameters</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the JSON object or scalar encapsulated in a list of <see cref="IGetReplicaResult"/> API objects.</returns>
+        [Obsolete("Use GetAllReplicasStreamAsync instead. This overload will be removed in the next major version, and GetAllReplicasStreamAsync renamed to GetAllReplicasAsync.")]
         public static IEnumerable<Task<IGetReplicaResult>> GetAllReplicasAsync(this ICouchbaseCollection collection, string id, Action<GetAllReplicasOptions> configureOptions)
         {
             var options = new GetAllReplicasOptions();
             configureOptions(options);
 
             return collection.GetAllReplicasAsync(id, options);
+        }
+
+        /// <summary>
+        /// Gets a stream of document data from the server, leveraging both the active and all available
+        /// replicas. Results are yielded in the order they arrive.
+        /// </summary>
+        /// <param name="collection">Couchbase collection.</param>
+        /// <param name="id">The id of the document.</param>
+        /// <returns>An <see cref="IAsyncEnumerable{T}"/> of <see cref="IGetReplicaResult"/>, one for each read that succeeds.</returns>
+        public static IAsyncEnumerable<IGetReplicaResult> GetAllReplicasStreamAsync(this ICouchbaseCollection collection, string id)
+        {
+            return collection.GetAllReplicasStreamAsync(id, GetAllReplicasOptions.Default);
+        }
+
+        /// <summary>
+        /// Gets a stream of document data from the server, leveraging both the active and all available
+        /// replicas. Results are yielded in the order they arrive.
+        /// </summary>
+        /// <param name="collection">Couchbase collection.</param>
+        /// <param name="id">The id of the document.</param>
+        /// <param name="configureOptions">Optional parameters</param>
+        /// <returns>An <see cref="IAsyncEnumerable{T}"/> of <see cref="IGetReplicaResult"/>, one for each read that succeeds.</returns>
+        public static IAsyncEnumerable<IGetReplicaResult> GetAllReplicasStreamAsync(this ICouchbaseCollection collection, string id, Action<GetAllReplicasOptions> configureOptions)
+        {
+            var options = new GetAllReplicasOptions();
+            configureOptions(options);
+
+            return collection.GetAllReplicasStreamAsync(id, options);
         }
 
         #endregion
@@ -829,7 +893,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">The builder for chaining sub doc operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">The builder for chaining sub doc operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> object.</returns>
         public static Task<ILookupInResult> LookupInAsync(this ICouchbaseCollection collection, string id,
             Action<LookupInSpecBuilder> configureBuilder)
@@ -845,7 +909,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">The builder for chaining sub doc operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">The builder for chaining sub doc operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">Any optional parameters.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> object.</returns>
         public static Task<ILookupInResult> LookupInAsync(this ICouchbaseCollection collection, string id,
@@ -865,7 +929,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">The builder for chaining sub doc operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">The builder for chaining sub doc operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> object.</returns>
         public static Task<ILookupInResult> LookupInAsync(this ICouchbaseCollection collection, string id,
@@ -882,7 +946,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> object.</returns>
         public static Task<ILookupInResult> LookupInAsync(this ICouchbaseCollection collection, string id,
             IEnumerable<LookupInSpec> specs)
@@ -895,7 +959,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">Any optional parameters.</param>
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> object.</returns>
         public static Task<ILookupInResult> LookupInAsync(this ICouchbaseCollection collection, string id,
@@ -961,7 +1025,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         public static Task<ILookupInReplicaResult> LookupInAnyReplicaAsync(this ICouchbaseCollection collection,
@@ -978,7 +1042,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         public static Task<ILookupInReplicaResult> LookupInAnyReplicaAsync(this ICouchbaseCollection collection,
@@ -994,7 +1058,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         public static Task<ILookupInReplicaResult> LookupInAnyReplicaAsync(this ICouchbaseCollection collection,
@@ -1012,7 +1076,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="options">Any optional parameters.</param>
         public static IAsyncEnumerable<ILookupInReplicaResult> LookupInAllReplicasAsync(this ICouchbaseCollection collection,
             string id, Action<LookupInSpecBuilder> configureBuilder,
@@ -1028,7 +1092,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="specs">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         public static IAsyncEnumerable<ILookupInReplicaResult> LookupInAllReplicasAsync(this ICouchbaseCollection collection,
@@ -1045,7 +1109,7 @@ namespace Couchbase.KeyValue
         /// </summary>
         /// <param name="collection">Couchbase collection.</param>
         /// <param name="id">The id of the document.</param>
-        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. There is a server enforced maximum of 16 sub document operations allowed per call.</param>
+        /// <param name="configureBuilder">An array of fetch operations - requires at least one: exists, get, count. The server sets the maximum number of sub document operations per call. The default is 16; on Couchbase Server 8.5 and later an administrator can raise it.</param>
         /// <param name="configureOptions">Any optional parameters.</param>
         [InterfaceStability(Level.Volatile)]
         public static IAsyncEnumerable<ILookupInReplicaResult> LookupInAllReplicasAsync(this ICouchbaseCollection collection,
@@ -1179,7 +1243,7 @@ namespace Couchbase.KeyValue
         /// <returns>An asynchronous <see cref="Task"/> containing the results of the lookup as an <see cref="ILookupInResult"/> of type T.</returns>
         [InterfaceStability(Level.Volatile)]
         public static async Task<IMutateInResult<TDocument>> MutateInAsync<TDocument>(
-            this ICouchbaseCollection collection, string id,  Action<MutateInSpecBuilder<TDocument>> configureBuilder,
+            this ICouchbaseCollection collection, string id, Action<MutateInSpecBuilder<TDocument>> configureBuilder,
             MutateInOptions? options = null)
         {
             var serializer = options?.TranscoderValue?.Serializer ??

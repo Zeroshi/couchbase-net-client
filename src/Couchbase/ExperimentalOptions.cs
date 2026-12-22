@@ -26,9 +26,27 @@ namespace Couchbase
         public bool EnableHttpVersion2 { get; set; } = false;
 
         /// <summary>
-        /// Enables push config notification if supported by the server version, otherwise, polling is used as before.
+        /// When true (default), the server tells the SDK at once when a config changes (Server 7.6 and later).
+        /// When false, or with an older server, the SDK gets config changes from its config poll.
         /// </summary>
         [InterfaceStability(Level.Volatile)] public bool EnablePushConfig { get; set; } = true;
+
+        /// <summary>
+        /// When true (default), the SDK polls for config changes every <see cref="ClusterOptions.ConfigPollInterval"/>
+        /// even when the server pushes them, so it finds a change it missed. When false, it polls only when a node does
+        /// not push. No effect when <see cref="EnablePushConfig"/> or <see cref="ClusterOptions.EnableConfigPolling"/>
+        /// is false. A <see cref="ClusterOptions.ConfigPollInterval"/> of zero or less, including
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>, turns polling off, so only pushes update the config.
+        /// </summary>
+        [InterfaceStability(Level.Volatile)] public bool EnablePollingWithPushConfig { get; set; } = true;
+
+        /// <summary>
+        /// The most TCP connects the SDK starts at once for one KV connection. It starts one connect, then one
+        /// more each second while none has connected. The first to connect is used and the others are closed.
+        /// All of them share <see cref="ClusterOptions.KvConnectTimeout"/>. A value below 1 counts as 1, which
+        /// makes a single connect. The default is 5.
+        /// </summary>
+        [InterfaceStability(Level.Volatile)] public int MaxKvConnectAttempts { get; set; } = 5;
 
         /// <summary>
         /// This is an internal setting to bypass product validation when doing Analytics queries against

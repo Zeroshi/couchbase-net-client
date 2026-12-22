@@ -58,6 +58,22 @@ namespace Couchbase.Core.Diagnostics.Tracing
             return span;
         }
 
+        /// <summary>
+        /// Starts the root span of a KV operation that the SDK sends on its own, such as a Hello or GetManifest.
+        /// </summary>
+        internal static IRequestSpan KvRootSpan(this IRequestTracer tracer, string operation)
+        {
+            var span = tracer.RequestSpan(operation);
+            if (span.CanWrite)
+            {
+                span.SetAttribute(OuterRequestSpans.Attributes.System.Key, OuterRequestSpans.Attributes.System.Value);
+                span.SetAttribute(OuterRequestSpans.Attributes.Service, OuterRequestSpans.ServiceSpan.Kv.Name);
+                span.SetAttribute(OuterRequestSpans.Attributes.Operation, operation);
+            }
+
+            return span;
+        }
+
         internal static IRequestSpan WithOperationId(this IRequestSpan span, IOperation operation)
         {
             if (span.CanWrite)
@@ -171,6 +187,7 @@ namespace Couchbase.Core.Diagnostics.Tracing
             return childSpan;
         }
 
+        [Obsolete("The View service has been deprecated use the Query service instead.")]
         internal static IRequestSpan DispatchSpan(this IRequestSpan parentSpan, IViewQuery viewQuery)
         {
             var childSpan = DispatchSpan(parentSpan);
@@ -209,8 +226,30 @@ namespace Couchbase.Core.Diagnostics.Tracing
         {
             if (span.CanWrite)
             {
-                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemoteHostname, remoteUri.Host);
+                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemoteHostname, remoteUri.DnsSafeHost);
                 span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemotePort, $"{remoteUri.Port}");
+            }
+
+            return span;
+        }
+
+        /// <summary>
+        /// Adds the address and port that an HTTP request was sent to (RFC 67: network.peer.address
+        /// and network.peer.port). RFC 67 says that network.peer.address is the IP address of the socket.
+        /// HttpClient resolves a hostname itself, so the SDK does not see that IP address: the address is
+        /// set only when the request URI holds an IP address (without the brackets of an IPv6 address).
+        /// NCBC-4419 is to get the IP address of the socket.
+        /// </summary>
+        internal static IRequestSpan WithPeerAddress(this IRequestSpan span, Uri remoteUri)
+        {
+            if (span.CanWrite)
+            {
+                if (remoteUri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+                {
+                    span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.NetworkPeerAddress, remoteUri.DnsSafeHost);
+                }
+
+                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.NetworkPeerPort, remoteUri.Port.ToStringInvariant());
             }
 
             return span;
@@ -256,6 +295,41 @@ namespace Couchbase.Core.Diagnostics.Tracing
             return span;
         }
 
+        /// <summary>
+        /// Adds a N1QL statement to the span. RFC 67: the stable <c>db.query.text</c> is set only when
+        /// <paramref name="hasParameters"/> is true, because without parameters the statement can contain
+        /// sensitive data. The legacy <c>db.statement</c> is always set, so existing users keep it.
+        /// </summary>
+        internal static IRequestSpan WithStatement(this IRequestSpan span, string statement, bool hasParameters)
+        {
+            if (!span.CanWrite)
+            {
+                return span;
+            }
+
+            // A span that is not wrapped has no semantic convention mapping, so it only ever sets the legacy name.
+            if (!hasParameters && span is RequestSpanWrapper wrapper)
+            {
+                wrapper.SetLegacyAttribute(OuterRequestSpans.Attributes.Statement, statement);
+            }
+            else
+            {
+                span.SetAttribute(OuterRequestSpans.Attributes.Statement, statement);
+            }
+
+            return span;
+        }
+
+        internal static IRequestSpan WithService(this IRequestSpan span, string service)
+        {
+            if (span.CanWrite)
+            {
+                span.SetAttribute(OuterRequestSpans.Attributes.Service, service);
+            }
+
+            return span;
+        }
+
         internal static IRequestSpan WithOperation(this IRequestSpan span, string operation)
         {
             if (span.CanWrite)
@@ -266,6 +340,7 @@ namespace Couchbase.Core.Diagnostics.Tracing
             return span;
         }
 
+        [Obsolete("The View service has been deprecated use the Query service instead.")]
         internal static IRequestSpan WithOperation(this IRequestSpan span, IViewQuery viewQuery)
         {
             return span.WithOperation($"{viewQuery.DesignDocName}/{viewQuery.ViewName}");

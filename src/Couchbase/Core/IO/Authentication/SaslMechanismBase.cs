@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Diagnostics.Tracing;
@@ -23,7 +24,6 @@ namespace Couchbase.Core.IO.Authentication
     {
         public IRequestTracer Tracer { get; }
         protected ILogger? Logger;
-        protected TimeSpan Timeout { get; set; } = TimeSpan.FromMilliseconds(2500);
         protected readonly IOperationConfigurator OperationConfigurator;
 
         protected SaslMechanismBase(IRequestTracer tracer, IOperationConfigurator operationConfigurator)
@@ -33,25 +33,31 @@ namespace Couchbase.Core.IO.Authentication
         }
 
         /// <summary>
-        /// The type of SASL mechanism to use: SCRAM-SHA1.
+        /// The type of SASL mechanism to use.
         /// </summary>
         public MechanismType MechanismType { get; internal set; }
+
+        /// <summary>
+        /// The username that the mechanism presents, for the log line when the server rejects it. Null for a
+        /// credential with no username, such as a JWT.
+        /// </summary>
+        protected virtual string? Username => null;
 
         public abstract Task AuthenticateAsync(IConnection connection,
             CancellationToken cancellationToken = default);
 
-        protected async Task<string> SaslStart(IConnection connection,  string message, IRequestSpan span, CancellationToken token)
+        protected async Task<string> SaslStart(IConnection connection, string message, IRequestSpan span, CancellationToken token)
         {
             using var childSpan = span.ChildSpan(OuterRequestSpans.ServiceSpan.Internal.SaslStart);
             using var authOp = new SaslStart
             {
-                Key = MechanismType.GetDescription()!,
+                Key = MechanismType.GetDescription()
+                    ?? throw new InvalidOperationException(
+                        $"MechanismType.{MechanismType} has no [Description] attribute; cannot derive SASL wire key."),
                 Content = message,
-                Timeout = Timeout,
                 Span = childSpan
             };
 
-            using var ctp = CancellationTokenPairSource.FromTimeout(Timeout, token);
             OperationConfigurator.Configure(authOp, SaslOptions.Instance);
             return await SendAsync(authOp, connection, token).ConfigureAwait(false);
         }
@@ -61,28 +67,15 @@ namespace Couchbase.Core.IO.Authentication
             using var childSpan = span.ChildSpan(OuterRequestSpans.ServiceSpan.Internal.SaslStep);
             using var op = new SaslStep()
             {
-                Key = "SCRAM-SHA1",//MechanismType.GetDescription(),
+                Key = MechanismType.GetDescription()
+                    ?? throw new InvalidOperationException(
+                        $"MechanismType.{MechanismType} has no [Description] attribute; cannot derive SASL wire key."),
                 Content = message,
-                Timeout = Timeout,
                 Span = childSpan,
             };
 
-            using var ctp = CancellationTokenPairSource.FromTimeout(Timeout, token);
             OperationConfigurator.Configure(op, SaslOptions.Instance);
-            return await SendAsync(op, connection, ctp.TokenPair).ConfigureAwait(false);
-        }
-
-        protected async Task<string> SaslList(IConnection connection, IRequestSpan span, CancellationToken token)
-        {
-            using var op = new SaslList()
-            {
-                Timeout = Timeout,
-                Span = span,
-            };
-
-            using var ctp = CancellationTokenPairSource.FromTimeout(Timeout, token);
-            OperationConfigurator.Configure(op, SaslOptions.Instance);
-            return await SendAsync(op, connection, ctp.TokenPair).ConfigureAwait(false);
+            return await SendAsync(op, connection, token).ConfigureAwait(false);
         }
 
         protected async Task<T> SendAsync<T>(IOperation<T> op, IConnection connection, CancellationToken cancellationToken)
@@ -91,7 +84,9 @@ namespace Couchbase.Core.IO.Authentication
 
             ResponseStatus status;
 
-            using var ctp = CancellationTokenPairSource.FromTimeout(Timeout, cancellationToken);
+            // The caller's token is the only limit: the connect attempt deadline (KvConnectTimeout) on a new
+            // connection, or KvTimeout for a reauthentication.
+            using var ctp = new CancellationTokenPairSource(cancellationToken);
             using (new OperationCancellationRegistration(op, ctp.TokenPair))
             {
                 status = await op.Completed.ConfigureAwait(false);
@@ -99,8 +94,10 @@ namespace Couchbase.Core.IO.Authentication
 
             if (status != ResponseStatus.Success && status != ResponseStatus.AuthenticationContinue)
             {
-                throw new AuthenticationFailureException(
-                    $"Cannot authenticate the user. Reason: {status}, Context: {op.GetValue()}");
+                var reply = op.GetValue()?.ToString();
+                throw new SaslAuthenticationFailedException(
+                    $"Cannot authenticate the user. Reason: {status}, Context: {SafeServerReply(reply)}",
+                    Username, MechanismType.GetDescription() ?? MechanismType.ToString(), status, reply);
             }
 
             if (status == ResponseStatus.Success)
@@ -109,6 +106,33 @@ namespace Couchbase.Core.IO.Authentication
             }
 
             return op.GetValue()!;
+        }
+
+        // A failed SASL reply comes from a server that has not proved who it is, and the exception that
+        // carries it is logged. Keep printable ASCII only, so the reply cannot forge log lines, and cap
+        // its length. A real server's error (JSON with a context and a ref) passes through unchanged.
+        internal static string SafeServerReply(string? reply)
+        {
+            const int maxLength = 512;
+            if (string.IsNullOrEmpty(reply))
+            {
+                return string.Empty;
+            }
+
+            var length = Math.Min(reply!.Length, maxLength);
+            var builder = new StringBuilder(length + 16);
+            for (var i = 0; i < length; ++i)
+            {
+                var c = reply[i];
+                builder.Append(c is >= ' ' and <= '~' ? c : '?');
+            }
+
+            if (reply.Length > maxLength)
+            {
+                builder.Append("...(truncated)");
+            }
+
+            return builder.ToString();
         }
 
         /// <summary>

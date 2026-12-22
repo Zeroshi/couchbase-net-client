@@ -11,14 +11,14 @@ namespace Couchbase.Utils
     internal static class ArrayExtensions
     {
 #if NETCOREAPP3_1_OR_GREATER
-        private static int GetRandomInt32(int toExclusive) => RandomNumberGenerator.GetInt32(toExclusive);
+        internal static int GetRandomInt32(int toExclusive) => RandomNumberGenerator.GetInt32(toExclusive);
 #else
         /// <summary>
         /// Provides random number generation for array randomization
         /// </summary>
         private static readonly Random Random = new();
 
-        private static int GetRandomInt32(int toExclusive) => Random.Next(toExclusive);
+        internal static int GetRandomInt32(int toExclusive) => Random.Next(toExclusive);
 #endif
 
         public static List<T> Shuffle<T>(this List<T> list)
@@ -258,11 +258,20 @@ namespace Couchbase.Utils
 
         public static ReadOnlyMemory<byte> StripBrackets(this ReadOnlyMemory<byte> theArray)
         {
-            if (theArray.Length > 1 && theArray.Span[0] == 0x5b && theArray.Span[theArray.Length-1] == 0x5d)
+            if (theArray.Length > 1 && theArray.Span[0] == 0x5b && theArray.Span[theArray.Length - 1] == 0x5d)
             {
                 return theArray.Slice(1, theArray.Length - 2);
             }
             return theArray;
+        }
+
+        public static ReadOnlySpan<byte> StripBrackets(this ReadOnlySpan<byte> theSpan)
+        {
+            if (theSpan.Length > 1 && theSpan[0] == 0x5b && theSpan[^1] == 0x5d)
+            {
+                return theSpan.Slice(1, theSpan.Length - 2);
+            }
+            return theSpan;
         }
 
         public static bool IsJson(this Span<byte> buffer) =>

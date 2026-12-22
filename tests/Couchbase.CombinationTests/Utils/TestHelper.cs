@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading.Tasks;
 using Couchbase.KeyValue;
 
@@ -23,12 +24,13 @@ public class TestHelper
         {
             try
             {
-                await _fixture.Cluster.Buckets.GetBucketAsync(bucketName).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                await _fixture.Cluster.Buckets.GetBucketAsync(bucketName);
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
                 continue;
             }
             isPresent = true;
@@ -45,14 +47,15 @@ public class TestHelper
         {
             try
             {
-                var bucket = await _fixture.Cluster.BucketAsync(bucketName ?? "default").ConfigureAwait(false);
-                var scope = await bucket.ScopeAsync(scopeName ?? "_default").ConfigureAwait(false);
-                await scope.CollectionAsync(collectionName).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                var bucket = await _fixture.Cluster.BucketAsync(bucketName ?? "default");
+                var scope = await bucket.ScopeAsync(scopeName ?? "_default");
+                await scope.CollectionAsync(collectionName);
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
                 continue;
             }
             isPresent = true;
@@ -63,8 +66,9 @@ public class TestHelper
 
     public async Task WaitUntilCollectionIsDropped(string collectionName, string? bucketName = null, string? scopeName = null, int limit = 10)
     {
-        var bucket = await _fixture.Cluster.BucketAsync(bucketName ?? "default").ConfigureAwait(false);
-        var scope = await bucket.ScopeAsync(scopeName ?? "_default").ConfigureAwait(false);
+        Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+        var bucket = await _fixture.Cluster.BucketAsync(bucketName ?? "default");
+        var scope = await bucket.ScopeAsync(scopeName ?? "_default");
 
         bool isGone = false;
         short retryCount = 0;
@@ -72,8 +76,8 @@ public class TestHelper
         {
             try
             {
-                var collection = await scope.CollectionAsync(collectionName).ConfigureAwait(false);
-                await collection.UpsertAsync(Guid.NewGuid().ToString(), new { TestContent = "Test" }).ConfigureAwait(false);
+                var collection = await scope.CollectionAsync(collectionName);
+                await collection.UpsertAsync(Guid.NewGuid().ToString(), new { TestContent = "Test" });
             }
             catch (Exception)
             {
@@ -81,7 +85,7 @@ public class TestHelper
                 break;
             }
             retryCount++;
-            await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+            await Task.Delay(LinearBackoff(retryCount));
         }
 
         if (!isGone) throw new CouchbaseException($"The consistency util failed out after {limit} attempts.");
@@ -97,15 +101,16 @@ public class TestHelper
         {
             try
             {
-                var bucket = await _fixture.Cluster.BucketAsync(bucketName ?? "default").ConfigureAwait(false);
-                var scope = await bucket.ScopeAsync(scopeName ?? "_default").ConfigureAwait(false);
-                var collection = await scope.CollectionAsync(collectionName ?? "_default").ConfigureAwait(false);
-                result = await collection.GetAsync(id).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                var bucket = await _fixture.Cluster.BucketAsync(bucketName ?? "default");
+                var scope = await bucket.ScopeAsync(scopeName ?? "_default");
+                var collection = await scope.CollectionAsync(collectionName ?? "_default");
+                result = await collection.GetAsync(id);
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
             }
 
             if (result != null)

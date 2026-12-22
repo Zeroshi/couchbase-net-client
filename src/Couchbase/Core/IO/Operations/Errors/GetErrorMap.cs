@@ -5,19 +5,23 @@ namespace Couchbase.Core.IO.Operations.Errors
 {
     internal sealed class GetErrorMap : OperationBase<ErrorMapDto>
     {
+        /// <inheritdoc />
+        // writes no key at all.
+        internal override bool RequiresCollectionId => false;
+
         private const int DefaultVersion = 2; // will be configurable at some point
 
         public ErrorMap ErrorMap { get; set; }
 
-        protected override void WriteKey(OperationBuilder builder)
+        internal override void WriteKey(OperationBuilder builder, bool collectionsEnabled)
         {
         }
 
-        protected override void WriteExtras(OperationBuilder builder)
+        internal override void WriteExtras(OperationBuilder builder)
         {
         }
 
-        protected override void WriteBody(OperationBuilder builder)
+        internal override void WriteBody(OperationBuilder builder)
         {
             var body = builder.GetSpan(sizeof(ushort));
             ByteConverter.FromInt16(DefaultVersion, body);
@@ -30,6 +34,8 @@ namespace Couchbase.Core.IO.Operations.Errors
         }
 
         public override OpCode OpCode => OpCode.GetErrorMap;
+
+        public override bool RequiresVBucketId => false;
     }
 }
 

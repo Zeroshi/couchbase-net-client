@@ -27,13 +27,17 @@ namespace Couchbase.UnitTests.Core.Diagnostics.Tracing.Fakes
         public EndPoint LocalEndPoint { get; internal set; }
         public EndpointState EndpointState { get; set; }
         public bool IsDead { get; }
+        public CancellationToken ClosedToken => CancellationToken.None;
         public TimeSpan IdleTime { get; }
         public ServerFeatureSet ServerFeatures { get; set; }
+
+        public string SupportedSaslMechanisms { get; set; }
 
         public string RemoteHost => throw new NotImplementedException();
 
         public string LocalHost => throw new NotImplementedException();
-        public Action<SlicedMemoryOwner<byte>> OnClusterMapChangeNotification { get; set; }
+        public Action<ReadOnlyMemory<byte>> OnServerRequest { get; set; }
+        public Action<ulong> OnAuthenticationStale { get; set; }
 
         public ValueTask SendAsync(ReadOnlyMemory<byte> buffer, IOperation operation, CancellationToken cancellationToken = default)
         {
@@ -53,5 +57,15 @@ namespace Couchbase.UnitTests.Core.Diagnostics.Tracing.Fakes
             span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemotePort, ((IPEndPoint) EndPoint).Port.ToString());
             span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.LocalId, ConnectionId.ToString());
         }
+
+        public void OnReady(KvReadyConnection ready)
+        {
+        }
+
+        public void SetEnding(KvConnectionEnding ending)
+        {
+        }
+
+        public KvConnectionEnding Ending => null;
     }
 }

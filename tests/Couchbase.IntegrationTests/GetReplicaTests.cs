@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Couchbase.IntegrationTests.Fixtures;
 using Couchbase.IntegrationTests.TestData;
 using Couchbase.KeyValue;
+using Couchbase.Test.Common.Fixtures;
 using Xunit;
 
 namespace Couchbase.IntegrationTests
@@ -19,15 +21,15 @@ namespace Couchbase.IntegrationTests
         [Fact(Skip = "NCBC-2820: skipping for this release.")]
         public async Task Can_get_any_replica()
         {
-            var collection = await _fixture.GetDefaultCollectionAsync().ConfigureAwait(false);
+            var collection = await _fixture.GetDefaultCollectionAsync();
             var key = Guid.NewGuid().ToString();
             var person = Person.Create();
 
             try
             {
-                await collection.InsertAsync(key, person).ConfigureAwait(false);
+                await collection.InsertAsync(key, person);
 
-                var result = await collection.GetAnyReplicaAsync(key).ConfigureAwait(false);
+                var result = await collection.GetAnyReplicaAsync(key);
                 Assert.NotEqual(ulong.MinValue, result.Cas);
                 Assert.Null(result.ExpiryTime);
 
@@ -36,22 +38,26 @@ namespace Couchbase.IntegrationTests
             }
             finally
             {
-                await collection.RemoveAsync(key).ConfigureAwait(false);
+                await collection.RemoveAsync(key);
             }
         }
 
         [Fact(Skip = "NCBC-2820: skipping for this release.")]
         public async Task Can_get_all_replicas()
         {
-            var collection = await _fixture.GetDefaultCollectionAsync().ConfigureAwait(false);
+            var collection = await _fixture.GetDefaultCollectionAsync();
             var key = Guid.NewGuid().ToString();
             var person = Person.Create();
 
             try
             {
-                await collection.InsertAsync(key, person).ConfigureAwait(false);
+                await collection.InsertAsync(key, person);
 
-                var result = await Task.WhenAll(collection.GetAllReplicasAsync(key)).ConfigureAwait(false);
+                var result = new List<IGetReplicaResult>();
+                await foreach (var replica in collection.GetAllReplicasStreamAsync(key))
+                {
+                    result.Add(replica);
+                }
                 Assert.Contains(result, x => x.IsActive);
                 Assert.Contains(result, x => !x.IsActive);
 
@@ -66,7 +72,7 @@ namespace Couchbase.IntegrationTests
             }
             finally
             {
-                await collection.RemoveAsync(key).ConfigureAwait(false);
+                await collection.RemoveAsync(key);
             }
         }
     }

@@ -1,6 +1,5 @@
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipelines;
@@ -24,56 +23,103 @@ using IRequestSpan = Couchbase.Core.Diagnostics.Tracing.IRequestSpan;
 
 namespace Couchbase.Core.IO.Connections
 {
-    internal sealed class MultiplexingConnection : IConnection
+    internal sealed partial class MultiplexingConnection : IConnection
     {
-        private static readonly ConcurrentBag<WeakReference<MultiplexingConnection>> _connections = new();
+        private static readonly WeakInstanceRegistry<MultiplexingConnection> _connections = new();
 
-        public static int GetConnectionCount() => _connections.Count(p => p.TryGetTarget(out var connection) && !connection.IsDead);
+        public static int GetConnectionCount() => GetConnectionCount(_connections);
 
-        private const uint MaxDocSize = 20971520;
+        /// <summary>
+        /// Counts the live connections in an explicit registry. Exists so that unit tests can exercise the
+        /// count against a registry they own; the process-wide one cannot be asserted on because test
+        /// classes running in parallel create connections of their own.
+        /// </summary>
+        internal static int GetConnectionCount(WeakInstanceRegistry<MultiplexingConnection> registry) => registry
+            .EnumerateLive()
+            .Count(static p => !p.IsDead);
+
+        /// <summary>
+        /// For UNIT TESTING ONLY. Whether this connection is still in the set tracked for diagnostics.
+        /// Membership of a specific instance is unaffected by connections which other tests create in parallel.
+        /// </summary>
+        internal bool IsTrackedForDiagnostics => _connections.EnumerateLive().Contains(this);
+
+        private readonly long _trackingId;
+
+        internal const uint MaxDocSize = 20971520;
         private readonly Stream _stream;
         private readonly ILogger<MultiplexingConnection> _logger;
         private readonly InFlightOperationSet _statesInFlight;
+
+        /// <summary>The operations sent on this connection and not yet answered.</summary>
+        internal int InFlightCount => _statesInFlight.Count;
         private LightweightStopwatch _stopwatch;
         private int _disposed;
+        private int _closing;
+
+        // RFC 0087: set once the connection is ready for operations; a connection that never got there has no end line.
+        private KvReadyConnection? _ready;
+        private KvConnectionEnding? _ending;
+        private int _endLogged;
+
+        // Never disposed: ClosedToken must stay readable after the connection closes.
+        private readonly CancellationTokenSource _closedCts = new();
 
         private readonly string _remoteHostString;
         private readonly string _localHostString;
         private readonly string _remotePortString;
         private readonly string _localPortString;
 
+        // Only read and written by the receive loop.
+        private bool _bucketSelected;
+        private static readonly TimeSpan InvalidatedCloseTimeout = TimeSpan.FromMinutes(1);
+        private readonly string _logicalRemoteHostname;
+
         // Connection pooling normally prevents simultaneous writes, but there are cases where they may occur,
         // such as when running Diagnostics pings. We therefore need to prevent them ourselves, as the internal
         // implementation of socket writes may interleave large buffers written from different threads.
         private readonly SemaphoreSlim _writeMutex = new(1);
 
-        public MultiplexingConnection(Socket socket, int maximumInFlightOperations, ILogger<MultiplexingConnection> logger)
+        public MultiplexingConnection(Socket socket, int maximumInFlightOperations,
+            ILogger<MultiplexingConnection> logger, string? logicalRemoteHostname = null, ulong? connectionId = null,
+            SdkInstanceId? instanceId = null, TimeProvider? timeProvider = null)
             : this(new NetworkStream(socket, true), maximumInFlightOperations,
-                socket.LocalEndPoint!, socket.RemoteEndPoint!, logger)
+                socket.LocalEndPoint!, socket.RemoteEndPoint!, logger, logicalRemoteHostname, connectionId, instanceId,
+                timeProvider)
         {
         }
 
         public MultiplexingConnection(Stream stream, int maximumInFlightOperations,
-            EndPoint localEndPoint, EndPoint remoteEndPoint, ILogger<MultiplexingConnection> logger)
+            EndPoint localEndPoint, EndPoint remoteEndPoint, ILogger<MultiplexingConnection> logger,
+            string? logicalRemoteHostname = null, ulong? connectionId = null, SdkInstanceId? instanceId = null,
+            TimeProvider? timeProvider = null)
         {
             _stream = stream ?? throw new ArgumentNullException(nameof(stream));
             LocalEndPoint = localEndPoint ?? throw new ArgumentNullException(nameof(localEndPoint));
             EndPoint = remoteEndPoint ?? throw new ArgumentNullException(nameof(remoteEndPoint));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-            _statesInFlight = new InFlightOperationSet(maximumInFlightOperations, TimeSpan.FromSeconds(75));
+            _statesInFlight = new InFlightOperationSet(maximumInFlightOperations, TimeSpan.FromSeconds(75),
+                timeProvider: timeProvider);
 
-            ConnectionId = ConnectionIdProvider.GetRandomLong();
-            ContextId = ClientIdentifier.FormatConnectionString(ConnectionId);
+            ConnectionId = connectionId ?? ConnectionIdProvider.GetRandomLong();
+            ContextId = (instanceId ?? SdkInstanceId.Standalone).FormatConnectionId(ConnectionId);
 
             _remoteHostString = ((IPEndPoint) EndPoint).Address.ToString() ?? DiagnosticsReportProvider.UnknownEndpointValue;
             _localHostString = ((IPEndPoint) LocalEndPoint).Address.ToString() ?? DiagnosticsReportProvider.UnknownEndpointValue;
             _remotePortString = ((IPEndPoint) EndPoint).Port.ToStringInvariant();
             _localPortString = ((IPEndPoint) LocalEndPoint).Port.ToStringInvariant();
+            _logicalRemoteHostname = logicalRemoteHostname ?? _remoteHostString;
 
             EndpointState = EndpointState.Connecting;
 
             _stopwatch = LightweightStopwatch.StartNew();
+
+            // Register before starting the receive loop, not after. ReceiveResponsesAsync runs
+            // synchronously until its first await, so on an already-dead stream it can reach
+            // Close() before this line would otherwise run - leaving Close() to remove a
+            // _trackingId that is still 0 and this line to register an already-closed connection.
+            _trackingId = _connections.Add(this);
 
             // We don't need the execution context to flow to the receive loop
             bool restoreFlow = false;
@@ -94,8 +140,6 @@ namespace Couchbase.Core.IO.Connections
                     ExecutionContext.RestoreFlow();
                 }
             }
-
-            _connections.Add(new WeakReference<MultiplexingConnection>(this, false));
         }
 
         public string ContextId { get; }
@@ -122,10 +166,16 @@ namespace Couchbase.Core.IO.Connections
         public bool IsSecure => false;
 
         /// <inheritdoc />
-        public bool IsDead => Volatile.Read(ref _disposed) > 0;
+        public bool IsDead => Volatile.Read(ref _disposed) > 0 || Volatile.Read(ref _closing) > 0;
+
+        /// <inheritdoc />
+        public CancellationToken ClosedToken => _closedCts.Token;
 
         /// <inheritdoc />
         public ServerFeatureSet ServerFeatures { get; set; } = ServerFeatureSet.Empty;
+
+        /// <inheritdoc />
+        public string? SupportedSaslMechanisms { get; set; }
 
         /// <inheritdoc />
         public async ValueTask SendAsync(ReadOnlyMemory<byte> request, IOperation operation, CancellationToken cancellationToken = default)
@@ -134,7 +184,8 @@ namespace Couchbase.Core.IO.Connections
             {
                 throw new ValueToolargeException("Encoded document exceeds the 20MB document size limit.");
             }
-            if (Volatile.Read(ref _disposed) > 0)
+
+            if (Volatile.Read(ref _closing) > 0)
             {
                 ThrowHelper.ThrowSocketNotAvailableException(nameof(MultiplexingConnection));
             }
@@ -156,9 +207,37 @@ namespace Couchbase.Core.IO.Connections
 
             // _writeMutex is used to prevent interleaved writes from different threads. This primarily
             // occurs when running Diagnostics pings or when using IConnectionPool.TrySendImmediatelyAsync.
-            await _writeMutex.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var lockTaken = false;
             try
             {
+                await _writeMutex.WaitAsync(cancellationToken).ConfigureAwait(false);
+                lockTaken = true;
+
+                // The lock can be granted after the token fires. The write would then fail and close the connection.
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException)
+            {
+                if (lockTaken)
+                {
+                    _writeMutex.Release();
+                }
+
+                // Nothing was written, so no reply frees the slot.
+                if (_statesInFlight.TryRemove(state.Opaque, out var removed))
+                {
+                    removed.Dispose();
+                }
+
+                throw;
+            }
+
+            // RFC 0084 latency starts at the write, as in the Java SDK, so the waits above and the encoding are left out.
+            operation.MarkDispatched();
+
+            try
+            {
+                // A write cut by the token can leave part of a frame on the stream, so the catch below closes the connection.
 #if SPAN_SUPPORT
                 await _stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
 #else
@@ -172,14 +251,15 @@ namespace Couchbase.Core.IO.Connections
                     .ConfigureAwait(false);
 #endif
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
             {
-                // Don't let cancellations kill the connection, just ignore.
-                // It's also unnecessary to forward this to the operation, as it is monitoring for cancellation
-                // and throws the correct exception type based on internal vs. external cancellation.
+                SetEnding(KvConnectionEnding.Unexpected("a write was cancelled before it finished"));
+                HandleDisconnect(e);
+                throw;
             }
             catch (Exception e)
             {
+                SetEnding(KvConnectionEnding.Error(e, "write failed"));
                 HandleDisconnect(e);
             }
             finally
@@ -216,14 +296,17 @@ namespace Couchbase.Core.IO.Connections
                     // Process as many complete operation as we have in the buffer
                     while (TryReadOperation(ref buffer, out SlicedMemoryOwner<byte> operationResponse))
                     {
+                        // Once Complete returns, the buffer belongs to the state (and the operation it queues),
+                        // so the catch below must not dispose it. HandleServerRequest owns the buffer of a server
+                        // request in the same way.
+                        var handedOff = false;
                         try
                         {
                             var magic = (Magic) operationResponse.Memory.Span[HeaderOffsets.Magic];
                             if (magic == Magic.ServerRequest)
                             {
-                                //This is the server sending a partial config request for CMCN
-                                //we want to publish it back to the ClusterNode to handle it
-                                OnClusterMapChangeNotification?.Invoke(operationResponse);
+                                handedOff = true;
+                                HandleServerRequest(operationResponse);
                             }
                             else
                             {
@@ -231,9 +314,13 @@ namespace Couchbase.Core.IO.Connections
                                 var opaque =
                                     ByteConverter.ToUInt32(operationResponse.Memory.Span.Slice(HeaderOffsets.Opaque),
                                         false);
+                                TrackBucketState(operationResponse.Memory.Span);
                                 if (_statesInFlight.TryGet(opaque, out var state))
                                 {
-                                    if (state.Complete(in operationResponse))
+                                    var completed = state.Complete(in operationResponse);
+                                    handedOff = true;
+                                    AfterStateCompletedForTests?.Invoke();
+                                    if (completed)
                                     {
                                         _statesInFlight.TryRemove(opaque, out _);
                                     }
@@ -246,9 +333,11 @@ namespace Couchbase.Core.IO.Connections
                         }
                         catch
                         {
-                            // Ownership of the buffer was not accepted by state.Complete due to an exception
-                            // Make sure we release the buffer
-                            operationResponse.Dispose();
+                            // Release the buffer only if state.Complete did not take it (it threw before or inside Complete)
+                            if (!handedOff)
+                            {
+                                operationResponse.Dispose();
+                            }
                             throw;
                         }
 
@@ -280,6 +369,58 @@ namespace Couchbase.Core.IO.Connections
                 await reader.CompleteAsync().ConfigureAwait(false);
             }
         }
+
+        /// <summary>
+        /// Watches responses for the connection's bucket state. Once a bucket has been selected, a NO_BUCKET
+        /// response means the server no longer associates this connection with it. The KV error map marks
+        /// NO_BUCKET as conn-state-invalidated, so the connection must be dropped; the pool's replacement
+        /// selects the bucket again.
+        /// </summary>
+        private void TrackBucketState(ReadOnlySpan<byte> response)
+        {
+            var status = (ResponseStatus) ByteConverter.ToInt16(response.Slice(HeaderOffsets.Status), true);
+            if ((OpCode) response[HeaderOffsets.Opcode] == OpCode.SelectBucket)
+            {
+                if (status == ResponseStatus.Success)
+                {
+                    _bucketSelected = true;
+                }
+            }
+            else if (status == ResponseStatus.BucketNotConnected && _bucketSelected && !IsDead)
+            {
+                _logger.LogDebug(
+                    "Connection {cid} received NO_BUCKET after selecting a bucket; closing it so it can be replaced.",
+                    ContextId);
+                SetEnding(KvConnectionEnding.Unexpected("NO_BUCKET (0x08) after select bucket"));
+
+                // Graceful: IsDead is set at once so nothing new is sent here, while responses to operations
+                // already in flight are still received and handled normally.
+                _ = CloseAsync(InvalidatedCloseTimeout).AsTask();
+            }
+        }
+
+        /// <summary>
+        /// Passes a request of the server to <see cref="OnServerRequest"/> and frees its buffer. An error of the
+        /// handler is logged and the connection stays open, as it does not affect the operations in flight.
+        /// </summary>
+        internal void HandleServerRequest(SlicedMemoryOwner<byte> request)
+        {
+            try
+            {
+                OnServerRequest?.Invoke(request.Memory);
+            }
+            catch (Exception ex)
+            {
+                LogServerRequestFailed(ex, ContextId);
+            }
+            finally
+            {
+                request.Dispose();
+            }
+        }
+
+        [LoggerMessage(1, LogLevel.Warning, "Handling a request of the server on connection {cid} failed")]
+        private partial void LogServerRequestFailed(Exception exception, string cid);
 
         /// <summary>
         /// Parses the received data checking the buffer to see if a completed response has arrived.
@@ -375,8 +516,11 @@ namespace Couchbase.Core.IO.Connections
             if (exception != null && Volatile.Read(ref _disposed) == 0)
             {
                 //you might throw an event here to be handled by owner of this class, or can implement reconnect directly here etc...
-                _logger.LogDebug(exception, "Handling disconnect for connection {cid}", ConnectionId);
+                _logger.LogDebug(exception, "Handling disconnect for connection {cid}", ContextId);
             }
+
+            // RFC 0087: the stream ended with no error, so the server closed it.
+            SetEnding(exception is null ? KvConnectionEnding.ClosedByServer : KvConnectionEnding.Error(exception));
 
             //in any case the current socket object should be closed, all states in flight released etc.
             Close();
@@ -389,11 +533,18 @@ namespace Couchbase.Core.IO.Connections
 
         public string LocalHost => _localHostString;
 
+        /// <inheritdoc />
+        public Action<ReadOnlyMemory<byte>>? OnServerRequest { get; set; }
+
         /// <summary>
-        /// Publishes any ClusterMapConfigNotification responses from the server to the subscriber
-        /// which in turn convert the response into a cluster map and possible publish to the ConfigHandler.
+        /// Test seam, always null in production: invoked in the receive loop after a state has taken a response's
+        /// buffer, so a test can fail that point and check that the buffer stays with the operation.
         /// </summary>
-        public Action<SlicedMemoryOwner<byte>>? OnClusterMapChangeNotification { get; set; }
+        /// <remarks>
+        /// A property, not a field: signed builds have no InternalsVisibleTo, so nothing in the assembly assigns it,
+        /// and an unassigned field is error CS0649 there.
+        /// </remarks>
+        internal Action? AfterStateCompletedForTests { get; set; }
 
         private void UpdateLastActivity()
         {
@@ -402,9 +553,19 @@ namespace Couchbase.Core.IO.Connections
 
         public void Close()
         {
+            // Close is the single funnel for connection teardown; CloseAsync always ends here. Untracking
+            // eagerly keeps the diagnostics registry sized to the number of live connections rather than
+            // the number ever created, which matters because the pool scale controller cycles connections
+            // continuously under a bursty workload.
+            _connections.Remove(_trackingId);
+
+            // set _closing just in case Close() was called before CloseAsync
+            Interlocked.Exchange(ref _closing, 1);
+
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                _logger.LogInformation("Closing connection {cid}", ConnectionId);
+                LogEnding();
+                _logger.LogDebug("Closing connection {cid}", ContextId);
 
                 try
                 {
@@ -412,7 +573,7 @@ namespace Couchbase.Core.IO.Connections
                 }
                 catch (Exception e)
                 {
-                    _logger.LogInformation(e, string.Empty);
+                    _logger.LogInformation(e, "Closing the stream of connection {cid} failed", ContextId);
                 }
                 finally
                 {
@@ -422,42 +583,102 @@ namespace Couchbase.Core.IO.Connections
                 _statesInFlight.Dispose();
 
                 EndpointState = EndpointState.Disconnected;
+
+                _closedCts.Cancel();
             }
             else
             {
-                _logger.LogInformation("Close called on already closed connection {cid}", ConnectionId);
+                _logger.LogDebug("Close called on already closed connection {cid}", ContextId);
             }
         }
 
         /// <inheritdoc />
         public async ValueTask CloseAsync(TimeSpan timeout)
         {
-            _logger.LogDebug("CloseAsync");
+            _logger.LogDebug("CloseAsync called on {cid} with timeout {timeout}", ContextId, timeout);
             if (Volatile.Read(ref _disposed) > 0)
             {
                 return;
             }
 
-            _logger.LogInformation("Closing connection {cid}, waiting {timeout} for {count} in-flight operations to complete.", ConnectionId, timeout, _statesInFlight.Count);
-
-            try
+            if (Interlocked.Exchange(ref _closing, 1) == 0)
             {
-                await _statesInFlight.WaitForAllOperationsAsync(timeout).ConfigureAwait(false);
+                // The connection is dead from here, so it has ended, and its owner can replace it while the
+                // operations in flight drain.
+                LogEnding();
+                _closedCts.Cancel();
 
-                Debug.Assert(_statesInFlight.Count == 0, "Expect no in-flight operations");
-                _logger.LogInformation("In-flight operations are complete on connection {cid}, proceeding to close.", ConnectionId);
+                _logger.LogDebug(
+                    "Closing connection {cid}, waiting {timeout} for {count} in-flight operations to complete.",
+                    ContextId, timeout, _statesInFlight.Count);
+
+                try
+                {
+                    await _statesInFlight.WaitForAllOperationsAsync(timeout).ConfigureAwait(false);
+                    // if we are racing with close, we can bail out here
+                    if (Volatile.Read(ref _disposed) > 0)
+                    {
+                        _logger.LogDebug("Close called while CloseAsync was waiting on operations on connection {cid}", ContextId);
+                        return;
+                    }
+
+                    Debug.Assert(_statesInFlight.Count == 0,
+                            $"Expect no in-flight operations on {ContextId}");
+
+                    _logger.LogDebug(
+                        "In-flight operations are complete on connection {cid}, proceeding to close.",
+                        ContextId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex,
+                        "Error waiting for all operations to gracefully complete before connection close.");
+                }
+
+                EndpointState = EndpointState.Disconnecting;
+
+                Close();
             }
-            catch (Exception ex)
+            else
             {
-                _logger.LogWarning(ex, "Error waiting for all operations to gracefully complete before connection close.");
+                _logger.LogDebug("CloseAsync already called on {cid}", ContextId);
             }
-
-            EndpointState = EndpointState.Disconnecting;
-
-            Close();
         }
 
         public void Dispose() => Close();
+
+        /// <inheritdoc />
+        public void OnReady(KvReadyConnection ready)
+        {
+            Interlocked.Exchange(ref _ready, ready);
+
+            // The connection can die between select bucket and here. Its end was not logged then, as it was not yet
+            // ready, so log it now. Both sides use a full fence, so at least one of them logs it.
+            if (IsDead)
+            {
+                LogEnding();
+            }
+        }
+
+        /// <inheritdoc />
+        public void SetEnding(KvConnectionEnding ending) => Interlocked.CompareExchange(ref _ending, ending, null);
+
+        /// <inheritdoc />
+        public KvConnectionEnding? Ending => Volatile.Read(ref _ending);
+
+        /// <summary>
+        /// Logs the end of the connection once, when it becomes dead, if it was ready for operations.
+        /// </summary>
+        private void LogEnding()
+        {
+            // Not ready yet: OnReady logs the end when it finds the connection dead.
+            if (Volatile.Read(ref _ready) is not { } ready || Interlocked.Exchange(ref _endLogged, 1) != 0)
+            {
+                return;
+            }
+
+            KvConnectLog.Ended(ready, this, Volatile.Read(ref _ending) ?? KvConnectionEnding.ClosedBySdk);
+        }
 
         /// <inheritdoc />
         public void AddTags(IRequestSpan span)
@@ -466,8 +687,10 @@ namespace Couchbase.Core.IO.Connections
             {
                 span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.LocalHostname, _localHostString);
                 span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.LocalPort, _localPortString);
-                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemoteHostname, _remoteHostString);
+                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemoteHostname, _logicalRemoteHostname);
                 span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.RemotePort, _remotePortString);
+                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.NetworkPeerAddress, _remoteHostString);
+                span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.NetworkPeerPort, _remotePortString);
                 span.SetAttribute(InnerRequestSpans.DispatchSpan.Attributes.LocalId, ContextId);
             }
         }

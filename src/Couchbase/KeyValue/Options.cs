@@ -1,8 +1,10 @@
 using System;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using Couchbase.Core.Compatibility;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.Core.IO.Operations;
@@ -183,12 +185,15 @@ namespace Couchbase.KeyValue
     #region GetAnyReplicaOptions
 
     /// <summary>
-    /// Optional parameters for <see cref="ICouchbaseCollection.GetAllReplicasAsync(string, GetAllReplicasOptions?)"/>
+    /// Optional parameters for <see cref="ICouchbaseCollection.GetAllReplicasStreamAsync(string, GetAllReplicasOptions?)"/>
+    /// and <see cref="ICouchbaseCollection.GetAllReplicasAsync(string, GetAllReplicasOptions?)"/>
     /// </summary>
     public class GetAllReplicasOptions : ITranscoderOverrideOptions, ITimeoutOptions
     {
         public static readonly ReadOnly DefaultReadOnly = new GetAllReplicasOptions().AsReadOnly();
-        TimeSpan? ITimeoutOptions.Timeout => default;
+
+        internal TimeSpan? TimeoutValue { get; private set; }
+        TimeSpan? ITimeoutOptions.Timeout => TimeoutValue;
 
         internal CancellationToken TokenValue { get; private set; }
         CancellationToken ITimeoutOptions.Token => TokenValue;
@@ -270,8 +275,15 @@ namespace Couchbase.KeyValue
         /// <summary>
         /// A <see cref="CancellationToken"/> for cooperative cancellation.
         /// </summary>
+        /// <remarks>
+        /// For <see cref="ICouchbaseCollection.GetAllReplicasStreamAsync(string, GetAllReplicasOptions?)"/>,
+        /// prefer to pass the token with <c>WithCancellation</c> on the stream. The stream sends no reads until
+        /// it is enumerated, so either token cancels the same reads. This method will be removed in the next major
+        /// version, together with the obsolete GetAllReplicasAsync.
+        /// </remarks>
         /// <param name="token"></param>
         /// <returns>A <see cref="GetAllReplicasOptions"/> instance for chaining.</returns>
+        [Obsolete("Use GetAllReplicasStreamAsync and pass the token with WithCancellation on the stream. This method will be removed in the next major version.")]
         public GetAllReplicasOptions CancellationToken(CancellationToken token)
         {
             if (ReferenceEquals(this, Default) && token != default)
@@ -286,10 +298,31 @@ namespace Couchbase.KeyValue
             return this;
         }
 
+        /// <summary>
+        /// The time in which each read, of the active and of each replica, will timeout if it does not complete.
+        /// If not set, <see cref="ClusterOptions.KvTimeout"/> is used.
+        /// </summary>
+        /// <param name="timeout"></param>
+        /// <returns>A <see cref="GetAllReplicasOptions"/> instance for chaining.</returns>
+        public GetAllReplicasOptions Timeout(TimeSpan timeout)
+        {
+            if (ReferenceEquals(this, Default))
+            {
+                return new GetAllReplicasOptions
+                {
+                    TimeoutValue = timeout
+                };
+            }
+
+            TimeoutValue = timeout;
+            return this;
+        }
+
         public static GetAllReplicasOptions Default { get; } = new();
 
-        public void Deconstruct(out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference)
+        public void Deconstruct(out TimeSpan? timeout, out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference)
         {
+            timeout = TimeoutValue;
             token = TokenValue;
             transcoder = TranscoderValue;
             retryStrategy = RetryStrategyValue;
@@ -297,18 +330,38 @@ namespace Couchbase.KeyValue
             readPreference = ReadPreferenceValue;
         }
 
+        // Kept for compatibility with callers compiled before Timeout was added.
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public void Deconstruct(out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference) =>
+            Deconstruct(out _, out token, out transcoder, out retryStrategy, out requestSpan, out readPreference);
+
         public ReadOnly AsReadOnly()
         {
-            this.Deconstruct(out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference);
-            return new ReadOnly(token, transcoder, retryStrategy, requestSpan, readPreference);
+            this.Deconstruct(out TimeSpan? timeout, out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference);
+            return new ReadOnly(timeout, token, transcoder, retryStrategy, requestSpan, readPreference);
         }
 
         public record ReadOnly(
+            TimeSpan? Timeout,
             CancellationToken Token,
             ITypeTranscoder? Transcoder,
             IRetryStrategy? RetryStrategy,
             IRequestSpan? RequestSpan,
-            InternalReadPreference ReadPreference);
+            InternalReadPreference ReadPreference) : ITranscoderOverrideOptions, ITimeoutOptions
+        {
+            // Kept for compatibility with callers compiled before Timeout was added.
+            [EditorBrowsable(EditorBrowsableState.Never)]
+            // The parameter names match the generated positional members, so named-argument calls still compile.
+            public ReadOnly(CancellationToken Token, ITypeTranscoder? Transcoder, IRetryStrategy? RetryStrategy, IRequestSpan? RequestSpan, InternalReadPreference ReadPreference)
+                : this(null, Token, Transcoder, RetryStrategy, RequestSpan, ReadPreference)
+            {
+            }
+
+            // Kept for compatibility with callers compiled before Timeout was added.
+            [EditorBrowsable(EditorBrowsableState.Never)]
+            public void Deconstruct(out CancellationToken Token, out ITypeTranscoder? Transcoder, out IRetryStrategy? RetryStrategy, out IRequestSpan? RequestSpan, out InternalReadPreference ReadPreference) =>
+                Deconstruct(out _, out Token, out Transcoder, out RetryStrategy, out RequestSpan, out ReadPreference);
+        }
     }
 
     #endregion
@@ -321,7 +374,9 @@ namespace Couchbase.KeyValue
     public class GetAnyReplicaOptions : ITranscoderOverrideOptions, ITimeoutOptions
     {
         public static readonly ReadOnly DefaultReadOnly = new GetAnyReplicaOptions().AsReadOnly();
-        TimeSpan? ITimeoutOptions.Timeout => default;
+
+        internal TimeSpan? TimeoutValue { get; private set; }
+        TimeSpan? ITimeoutOptions.Timeout => TimeoutValue;
 
         internal ITypeTranscoder? TranscoderValue { get; private set; }
         ITypeTranscoder? ITranscoderOverrideOptions.Transcoder => TranscoderValue;
@@ -414,10 +469,31 @@ namespace Couchbase.KeyValue
             return this;
         }
 
+        /// <summary>
+        /// The time in which each read, of the active and of each replica, will timeout if it does not complete.
+        /// If not set, <see cref="ClusterOptions.KvTimeout"/> is used.
+        /// </summary>
+        /// <param name="timeout"></param>
+        /// <returns>A <see cref="GetAnyReplicaOptions"/> instance for chaining.</returns>
+        public GetAnyReplicaOptions Timeout(TimeSpan timeout)
+        {
+            if (ReferenceEquals(this, Default))
+            {
+                return new GetAnyReplicaOptions
+                {
+                    TimeoutValue = timeout
+                };
+            }
+
+            TimeoutValue = timeout;
+            return this;
+        }
+
         public static GetAnyReplicaOptions Default { get; } = new();
 
-        public void Deconstruct(out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference)
+        public void Deconstruct(out TimeSpan? timeout, out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference)
         {
+            timeout = TimeoutValue;
             token = TokenValue;
             transcoder = TranscoderValue;
             retryStrategy = RetryStrategyValue;
@@ -425,18 +501,148 @@ namespace Couchbase.KeyValue
             readPreference = ReadPreferenceValue;
         }
 
+        // Kept for compatibility with callers compiled before Timeout was added.
+        [EditorBrowsable(EditorBrowsableState.Never)]
+        public void Deconstruct(out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference) =>
+            Deconstruct(out _, out token, out transcoder, out retryStrategy, out requestSpan, out readPreference);
+
         public ReadOnly AsReadOnly()
         {
-            this.Deconstruct(out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference);
-            return new ReadOnly(token, transcoder, retryStrategy, requestSpan, readPreference);
+            this.Deconstruct(out TimeSpan? timeout, out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan, out InternalReadPreference readPreference);
+            return new ReadOnly(timeout, token, transcoder, retryStrategy, requestSpan, readPreference);
         }
 
         public record ReadOnly(
+            TimeSpan? Timeout,
             CancellationToken Token,
             ITypeTranscoder? Transcoder,
             IRetryStrategy? RetryStrategy,
             IRequestSpan? RequestSpan,
-            InternalReadPreference ReadPreference);
+            InternalReadPreference ReadPreference)
+        {
+            // Kept for compatibility with callers compiled before Timeout was added.
+            [EditorBrowsable(EditorBrowsableState.Never)]
+            // The parameter names match the generated positional members, so named-argument calls still compile.
+            public ReadOnly(CancellationToken Token, ITypeTranscoder? Transcoder, IRetryStrategy? RetryStrategy, IRequestSpan? RequestSpan, InternalReadPreference ReadPreference)
+                : this(null, Token, Transcoder, RetryStrategy, RequestSpan, ReadPreference)
+            {
+            }
+
+            // Kept for compatibility with callers compiled before Timeout was added.
+            [EditorBrowsable(EditorBrowsableState.Never)]
+            public void Deconstruct(out CancellationToken Token, out ITypeTranscoder? Transcoder, out IRetryStrategy? RetryStrategy, out IRequestSpan? RequestSpan, out InternalReadPreference ReadPreference) =>
+                Deconstruct(out _, out Token, out Transcoder, out RetryStrategy, out RequestSpan, out ReadPreference);
+        }
+    }
+
+    #endregion
+
+    #region GetReplicaOptions
+
+    /// <summary>
+    /// Optional parameters for <see cref="ICouchbaseCollection.GetReplicaAsync(string, GetReplicaStrategy, GetReplicaOptions?)"/>
+    /// </summary>
+    [InterfaceStability(Level.Uncommitted)]
+    public class GetReplicaOptions : ITranscoderOverrideOptions, ITimeoutOptions
+    {
+        public static readonly ReadOnly DefaultReadOnly = new GetReplicaOptions().AsReadOnly();
+
+        internal TimeSpan? TimeoutValue { get; private set; }
+        TimeSpan? ITimeoutOptions.Timeout => TimeoutValue;
+
+        internal CancellationToken TokenValue { get; private set; }
+        CancellationToken ITimeoutOptions.Token => TokenValue;
+
+        internal ITypeTranscoder? TranscoderValue { get; private set; }
+        ITypeTranscoder? ITranscoderOverrideOptions.Transcoder => TranscoderValue;
+
+        internal IRetryStrategy? RetryStrategyValue { get; private set; }
+        IRetryStrategy? IKeyValueOptions.RetryStrategy => RetryStrategyValue;
+
+        internal IRequestSpan? RequestSpanValue { get; private set; }
+
+        public static GetReplicaOptions Default { get; } = new();
+
+        /// <summary>
+        /// Inject an external span which will be the parent span of the internal span(s).
+        /// </summary>
+        /// <param name="span">An <see cref="IRequestSpan"/></param>
+        /// <returns>A <see cref="GetReplicaOptions"/> instance for chaining.</returns>
+        public GetReplicaOptions RequestSpan(IRequestSpan span)
+        {
+            RequestSpanValue = span;
+            return this;
+        }
+
+        /// <summary>
+        /// Inject a custom <see cref="IRetryStrategy"/>.
+        /// </summary>
+        /// <param name="retryStrategy"></param>
+        /// <returns>A <see cref="GetReplicaOptions"/> instance for chaining.</returns>
+        public GetReplicaOptions RetryStrategy(IRetryStrategy retryStrategy)
+        {
+            Debug.Assert(!ReferenceEquals(this, Default), "Default should be immutable");
+            RetryStrategyValue = retryStrategy;
+            return this;
+        }
+
+        /// <summary>
+        /// Inject a <see cref="ITypeTranscoder"/> other than the default <see cref="JsonTranscoder"/>.
+        /// </summary>
+        /// <param name="transcoder"></param>
+        /// <returns>A <see cref="GetReplicaOptions"/> instance for chaining.</returns>
+        public GetReplicaOptions Transcoder(ITypeTranscoder? transcoder)
+        {
+            Debug.Assert(!ReferenceEquals(this, Default), "Default should be immutable");
+            TranscoderValue = transcoder;
+            return this;
+        }
+
+        /// <summary>
+        /// The time in which the operation will timeout if it does not complete.
+        /// </summary>
+        /// <param name="timeout"></param>
+        /// <returns>A <see cref="GetReplicaOptions"/> instance for chaining.</returns>
+        public GetReplicaOptions Timeout(TimeSpan timeout)
+        {
+            Debug.Assert(!ReferenceEquals(this, Default), "Default should be immutable");
+            TimeoutValue = timeout;
+            return this;
+        }
+
+        /// <summary>
+        /// A <see cref="CancellationToken"/> for cooperative cancellation.
+        /// </summary>
+        /// <param name="token"></param>
+        /// <returns>A <see cref="GetReplicaOptions"/> instance for chaining.</returns>
+        public GetReplicaOptions CancellationToken(CancellationToken token)
+        {
+            Debug.Assert(!ReferenceEquals(this, Default), "Default should be immutable");
+            TokenValue = token;
+            return this;
+        }
+
+        public void Deconstruct(out TimeSpan? timeout, out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan)
+        {
+            timeout = TimeoutValue;
+            token = TokenValue;
+            transcoder = TranscoderValue;
+            retryStrategy = RetryStrategyValue;
+            requestSpan = RequestSpanValue;
+        }
+
+        public ReadOnly AsReadOnly()
+        {
+            this.Deconstruct(out TimeSpan? timeout, out CancellationToken token, out ITypeTranscoder? transcoder, out IRetryStrategy? retryStrategy, out IRequestSpan? requestSpan);
+            return new ReadOnly(timeout, token, transcoder, retryStrategy, requestSpan);
+        }
+
+        public record ReadOnly(
+            TimeSpan? Timeout,
+            CancellationToken Token,
+            ITypeTranscoder? Transcoder,
+            IRetryStrategy? RetryStrategy,
+            IRequestSpan? RequestSpan);
     }
 
     #endregion
@@ -701,8 +907,15 @@ namespace Couchbase.KeyValue
         /// <summary>
         /// A <see cref="CancellationToken"/> for cooperative cancellation.
         /// </summary>
+        /// <remarks>
+        /// Prefer to pass the token with <c>WithCancellation</c> on the stream that
+        /// <see cref="ICouchbaseCollection.LookupInAllReplicasAsync"/> returns. The stream sends no lookups
+        /// until it is enumerated, so either token cancels the same lookups. This method will be removed in the
+        /// next major version.
+        /// </remarks>
         /// <param name="token"></param>
         /// <returns>An options instance for chaining.</returns>
+        [Obsolete("Pass the token with WithCancellation on the stream that LookupInAllReplicasAsync returns. This method will be removed in the next major version.")]
         public LookupInAllReplicasOptions CancellationToken(CancellationToken token)
         {
             Debug.Assert(!ReferenceEquals(this, Default), "Default should be immutable");

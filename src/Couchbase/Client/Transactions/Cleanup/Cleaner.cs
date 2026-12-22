@@ -6,13 +6,16 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Couchbase.KeyValue;
 using Couchbase.Client.Transactions.Components;
+using Couchbase.Client.Transactions.Config;
 using Couchbase.Client.Transactions.DataAccess;
 using Couchbase.Client.Transactions.DataModel;
 using Couchbase.Client.Transactions.Error;
+using Couchbase.Client.Transactions.Internal;
 using Couchbase.Client.Transactions.Internal.Test;
 using Couchbase.Client.Transactions.LogUtil;
 using Couchbase.Client.Transactions.Support;
 using Couchbase.Core.IO.Operations;
+using Couchbase.Utils;
 using Couchbase.Core.IO.Transcoders;
 using Microsoft.Extensions.Logging;
 
@@ -152,7 +155,7 @@ namespace Couchbase.Client.Transactions.Cleanup
                                 opts => opts.Cas(op.Cas)
                                     .Durability(cleanupRequest.GetDurabilityLevel())
                                     .AccessDeleted(true)
-                                    .PreserveTtl(collection.Scope.Bucket.SupportsCollections)
+                                    .PreserveTtl(collection.SupportsPreserveTtl())
                                     .Timeout(_keyValueTimeout)).CAF();
                         }
                         else
@@ -176,7 +179,7 @@ namespace Couchbase.Client.Transactions.Cleanup
                                 specs.Remove(TransactionFields.TransactionInterfacePrefixOnly, isXattr: true),
                             opts => opts.Cas(op.Cas)
                                 .AccessDeleted(true)
-                                .PreserveTtl(collection.Scope.Bucket.SupportsCollections)
+                                .PreserveTtl(collection.SupportsPreserveTtl())
                                 .Timeout(_keyValueTimeout)).CAF();
                     }).CAF();
             }
@@ -192,19 +195,8 @@ namespace Couchbase.Client.Transactions.Cleanup
                 await CleanupDoc(dr, requireCrc32ToMatchStaging: true, attemptId: cleanupRequest.AttemptId,
                     perDoc: async (op) =>
                     {
-                        // NOTE: we could do this more compactly, but this insures we reify the
-                        // content with the correct runtime type.
                         await TestHooks.BeforeCommitDoc(dr.Id).CAF();
-                        if (op.StagedContent!.IsBinary)
-                        {
-                            var content = op.StagedContent.ContentAs<byte[]>();
-                            await UnstageInsertOrRemove(op, content, durabilityLevel).CAF();
-                        }
-                        else
-                        {
-                            var content = op.StagedContent.ContentAs<object>();
-                            await UnstageInsertOrRemove(op, content, durabilityLevel).CAF();
-                        }
+                        await CommitStagedDoc(op, durabilityLevel).CAF();
                     }).CAF();
             }
 
@@ -223,18 +215,37 @@ namespace Couchbase.Client.Transactions.Cleanup
             }
         }
 
-        private async Task UnstageInsertOrRemove<T>(DocumentLookupResult op, T content,
+        /// <summary>
+        /// Commits one staged insert or replace from a COMMITTED attempt.
+        /// </summary>
+        /// <remarks>
+        /// The staged bytes are written exactly as they were staged, JSON or binary. Decoding and
+        /// encoding them again can change the document (number and date formats, for example), and
+        /// this cleaner may not have the serializer that staged them.
+        /// </remarks>
+        internal Task CommitStagedDoc(DocumentLookupResult op, DurabilityLevel durabilityLevel)
+        {
+            var content = op.StagedContent?.ContentAs<byte[]>()
+                ?? throw new InvalidOperationException("The document has no staged content to commit.");
+            return UnstageInsertOrRemove(op, content, durabilityLevel);
+        }
+
+        private async Task UnstageInsertOrRemove(DocumentLookupResult op, byte[] content,
             DurabilityLevel durabilityLevel)
         {
             var coll = op.DocumentCollection;
             if (op.IsDeleted)
             {
+                // InsertAsync has no flags option; the persisted flags are whatever the transcoder's
+                // GetFormat returns. Pin them to the staged flags (txn.aux.uf) — we did not stage
+                // this doc, so re-deriving from the transcoder would not preserve the user's flags.
                 await coll.InsertAsync(op.Id, content,
                     options =>
                     {
                         options.Durability(durabilityLevel)
-                            .Transcoder(op.StagedContent?.Transcoder);
-                        if (op.Expiry.HasValue) options.Expiry(op.Expiry.Value);
+                            // RawBinaryTranscoder writes the staged bytes unchanged, whatever the flags.
+                            .Transcoder(new FixedFlagsTranscoder(new RawBinaryTranscoder(), op.StagedContent!.Flags));
+                        if (op.Expiry.HasValue) options.Expiry(TransactionExpiry.ToServerExpiry(op.Expiry.Value));
                     }).CAF();
             }
             else
@@ -245,13 +256,15 @@ namespace Couchbase.Client.Transactions.Cleanup
                 {
                     opts.Durability(durabilityLevel)
                         .Transcoder(op.StagedContent?.Transcoder)
-                        .Flags(op.StagedContent!.Transcoder.GetFormat(content))
+                        // Use the flags recorded at staging time (txn.aux.uf), not flags
+                        // re-derived from this cleaner's transcoder — we did not stage this doc.
+                        .Flags(op.StagedContent!.Flags)
                         .Timeout(_keyValueTimeout)
                         .Cas(op.Cas)
-                        .PreserveTtl(coll.Scope.Bucket.SupportsCollections);
+                        .PreserveTtl(coll.SupportsPreserveTtl());
                     if (op.Expiry.HasValue)
                     {
-                        opts.Expiry(op.Expiry.Value);
+                        opts.Expiry(TransactionExpiry.ToServerExpiry(op.Expiry.Value));
                         opts.PreserveTtl(false);
                     }
                 }).CAF();

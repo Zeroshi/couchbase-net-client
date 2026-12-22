@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
@@ -10,6 +11,7 @@ using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.Diagnostics.Metrics;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.IO.Compression;
@@ -19,6 +21,7 @@ using Couchbase.Core.IO.Operations.Errors;
 using Couchbase.Core.IO.Transcoders;
 using Couchbase.Core.Retry;
 using Couchbase.Core.Utils;
+using Couchbase.KeyValue;
 using Couchbase.Utils;
 using Microsoft.Extensions.ObjectPool;
 
@@ -38,6 +41,24 @@ namespace Couchbase.Core.IO.Operations
         private IRetryStrategy? _retryStrategy;
         private volatile bool _isSent;
         private IRequestSpan? _dispatchSpan;
+
+        // Timestamps on _dispatchClock for this attempt. Each flag is written after its timestamp, so a reader that
+        // sees the flag also sees the timestamp. Any value, zero included, is a valid timestamp. With no clock, the
+        // attempt is not timed and reads no clock.
+        private TimeProvider? _dispatchClock;
+        private long _dispatchedAt;
+        private long _respondedAt;
+        private volatile bool _dispatched;
+        private volatile bool _responded;
+
+        // RFC 0087 req phases of the whole request, across its attempts. Null for a request the periodic stats do not time.
+        private RequestPhaseTimer? _phases;
+
+        // An OperationCancelCause. Set once for each attempt, by the first cancel.
+        private int _cancelCause;
+
+        // 1 once the latency of a response after a timeout is recorded, so it is recorded once.
+        private int _orphanLatencyRecorded;
         private bool _isOrphaned;
         private volatile string? _lastDispatchedFrom;
         private volatile string? _lastDispatchedTo;
@@ -86,6 +107,18 @@ namespace Couchbase.Core.IO.Operations
         /// <inheritdoc />
         public uint? Cid { get; set; }
 
+        /// <summary>
+        /// Whether this operation addresses a document, and must therefore carry a leb128 collection
+        /// ID when the connection has negotiated collections.
+        /// </summary>
+        /// <remarks>
+        /// True is the default because it is the safe value: an operation added without a thought
+        /// about framing then fails loudly instead of silently addressing the wrong collection.
+        /// Connection and cluster level operations - HELO, SASL, SELECT_BUCKET, GET_CID and the like
+        /// - carry a key that is not a document ID and must override this to false.
+        /// </remarks>
+        internal virtual bool RequiresCollectionId => true;
+
         public byte[]? EncodedKey { get; set; }
 
         /// <inheritdoc />
@@ -112,14 +145,24 @@ namespace Couchbase.Core.IO.Operations
         /// <inheritdoc />
         public uint Opaque { get; set; }
 
-        /// <inheritdoc />
-        public ulong Cas { get; set; }
+        /// <summary>
+        /// The CAS that the caller sent with the request. No reply changes it.
+        /// </summary>
+        public ulong Cas { get; init; }
+
+        /// <summary>
+        /// The CAS of the last reply that the operation read, which the server sets only when the operation succeeded.
+        /// </summary>
+        public ulong ReplyCas => Header.Cas;
 
         /// <inheritdoc />
         public short? VBucketId { get; set; }
 
         /// <inheritdoc />
         public short? ReplicaIdx { get; protected set; }
+
+        /// <inheritdoc />
+        public GetReplicaStrategy? ReplicaStrategy { get; protected set; }
 
         /// <inheritdoc />
         public OperationHeader Header { get; set; }
@@ -148,6 +191,186 @@ namespace Couchbase.Core.IO.Operations
 
         /// <inheritdoc />
         public virtual bool IsReadOnly => true;
+
+        /// <inheritdoc />
+        public void BeginAttempt(TimeProvider? dispatchClock)
+        {
+            _dispatched = false;
+            _responded = false;
+            Volatile.Write(ref _cancelCause, (int) OperationCancelCause.None);
+            Volatile.Write(ref _orphanLatencyRecorded, 0);
+            _dispatchClock = dispatchClock;
+
+            // Not every reply is read, so the server time of the last attempt would count again for this one.
+            LastServerDuration = null;
+        }
+
+        /// <inheritdoc />
+        public void MarkDispatched()
+        {
+            if (_dispatchClock is not { } clock)
+            {
+                return;
+            }
+
+            _responded = false;
+            _dispatchedAt = clock.GetTimestamp();
+            _dispatched = true;
+            _phases?.Mark(_dispatchedAt, RequestPhase.Net);
+        }
+
+        /// <inheritdoc />
+        public void MarkResponseReceived()
+        {
+            // RFC 0084 latency ends at the first response, as in the Java SDK, so the time to handle it is left out.
+            if (_dispatched && !_responded)
+            {
+                _respondedAt = _dispatchClock!.GetTimestamp();
+                _responded = true;
+                _phases?.Mark(_respondedAt, RequestPhase.IoWait);
+
+                // A response to an attempt that already timed out. Record it here, before the connection handles the
+                // status: a terminal range scan status throws before the response reaches HandleOperationCompleted.
+                if (_isCompleted == 1)
+                {
+                    TryRecordOrphanLatency();
+                }
+            }
+            else if (_responded)
+            {
+                // A later response of a stream, after MarkMoreResponsesExpected.
+                MarkPhase(RequestPhase.IoWait);
+            }
+        }
+
+        /// <summary>
+        /// Called by the connection after it handles a response of a stream that has more to come. The wait for the
+        /// next response is network and server time, not a wait for a thread.
+        /// </summary>
+        internal void MarkMoreResponsesExpected() => MarkPhase(RequestPhase.Net);
+
+        // RFC 0084: a response after a timeout still gives the true latency of the attempt. The timeout already
+        // counted the request, so only the latency is recorded, and only once.
+        private void TryRecordOrphanLatency()
+        {
+            if (CancelCause == OperationCancelCause.Timeout
+                && OrphanLatencyRecorder is { } recorder
+                && DispatchLatency is { } latency
+                && Interlocked.Exchange(ref _orphanLatencyRecorded, 1) == 0)
+            {
+                // This can run on the connection's read loop, where a throw would close the connection and fail
+                // every operation in flight on it. A telemetry fault must not do that. The recorder logs its own.
+                try
+                {
+                    recorder.RecordOrphanLatency(this, latency);
+                }
+                catch
+                {
+                    // Ignored: losing one latency is better than losing the connection.
+                }
+            }
+        }
+
+        /// <inheritdoc />
+        public TimeSpan? DispatchLatency =>
+            _dispatched && _responded ? _dispatchClock!.GetElapsedTime(_dispatchedAt, _respondedAt) : null;
+
+        /// <inheritdoc />
+        public PhaseTiming PhaseTiming { get; private set; }
+
+        /// <inheritdoc />
+        public void BeginRequestPhases(TimeProvider clock, RequestPhaseRecorder? recorder)
+        {
+            PhaseTiming = recorder is null ? PhaseTiming.NotTimed : PhaseTiming.Timed;
+            _phases = recorder is null ? null : new RequestPhaseTimer(clock, recorder);
+        }
+
+        /// <inheritdoc />
+        public void MarkQueued()
+        {
+            if (_phases is { } phases)
+            {
+                phases.Start(phases.Clock.GetTimestamp(), RequestPhase.Queue);
+            }
+        }
+
+        /// <inheritdoc />
+        public void EndAttemptPhases() => EndPhase();
+
+        /// <inheritdoc />
+        public long? RetryWaitStarted() => _phases?.Clock.GetTimestamp();
+
+        /// <inheritdoc />
+        public void RetryWaitEnded(long startedAt)
+        {
+            if (_phases is { } phases)
+            {
+                var now = phases.Clock.GetTimestamp();
+                phases.AddRetry(now - startedAt, now);
+            }
+        }
+
+        /// <inheritdoc />
+        public void FinishRequestPhases()
+        {
+            if (_phases is not { } phases)
+            {
+                return;
+            }
+
+            // The request ends where its last attempt or backoff ended. What follows, in the caller, is the
+            // application's time.
+            _phases = null;
+            var end = phases.InPhase ? phases.Clock.GetTimestamp() : phases.LastEnd;
+            phases.Recorder.Record(phases.Finish(end));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void MarkPhase(RequestPhase next)
+        {
+            if (_phases is { InPhase: true } phases)
+            {
+                phases.Mark(phases.Clock.GetTimestamp(), next);
+            }
+        }
+
+        private void EndPhase()
+        {
+            if (_phases is { InPhase: true } phases)
+            {
+                phases.End(phases.Clock.GetTimestamp());
+            }
+        }
+
+        // Completes a timed attempt. The completion can run the caller's continuation on this thread, the
+        // application's code included, and that time is the user phase.
+        private void CompleteTimed(RequestPhaseTimer phases, ResponseStatus status)
+        {
+            var clock = phases.Clock;
+            var completing = clock.GetTimestamp();
+            phases.End(completing);
+            if (LastServerDuration is { } server)
+            {
+                phases.AddServer(server);
+            }
+
+            _valueTaskSource.SetResult(status);
+            phases.Recorder.Record(RequestPhase.User,
+                (long) ((clock.GetTimestamp() - completing) * 1_000_000.0 / clock.TimestampFrequency));
+        }
+
+        /// <inheritdoc />
+        public IOrphanLatencyRecorder? OrphanLatencyRecorder { get; set; }
+
+        /// <inheritdoc />
+        public OperationCancelCause LatchCancelCause(OperationCancelCause cause)
+        {
+            var previous = Interlocked.CompareExchange(ref _cancelCause, (int) cause, (int) OperationCancelCause.None);
+            return previous == (int) OperationCancelCause.None ? cause : (OperationCancelCause) previous;
+        }
+
+        /// <inheritdoc />
+        public OperationCancelCause CancelCause => (OperationCancelCause) Volatile.Read(ref _cancelCause);
 
         /// <inheritdoc />
         public bool IsSent
@@ -210,7 +433,7 @@ namespace Couchbase.Core.IO.Operations
         #region Public Properties
 
         /// <summary>
-        /// Expiration to apply for mutation operations, and returns the expiration after the operation is completed.
+        /// Expiration to send with the request.
         /// </summary>
         public uint Expires { get; set; }
 
@@ -357,8 +580,14 @@ namespace Couchbase.Core.IO.Operations
 
             var span = buffer.Memory.Span;
             Header = OperationHeader.Read(span);
-            Cas = Header.Cas;
             _data = buffer;
+
+            if (Header.Status == ResponseStatus.VBucketBelongsToAnotherServer)
+            {
+                // The body of this reply holds a config or nothing, meaning there are no extras to read.
+                TryReadServerDuration(span);
+                return;
+            }
 
             ReadExtras(span);
         }
@@ -368,8 +597,6 @@ namespace Couchbase.Core.IO.Operations
             if (buffer.Length > Header.ExtrasOffset)
             {
                 Flags = Flags.Read(buffer.Slice(Header.ExtrasOffset));
-
-                Expires = ByteConverter.ToUInt32(buffer.Slice(25));
 
                 TryReadServerDuration(buffer);
             }
@@ -397,24 +624,23 @@ namespace Couchbase.Core.IO.Operations
         }
 
         /// <inheritdoc />
-        public BucketConfig? ReadConfig(ITypeTranscoder transcoder)
+        public BucketConfig? ReadConfig(ITypeTranscoder transcoder, string originHost, NetworkSelector selector,
+            ConfigReceiptLog receiptLog, ConfigSource source, ConfigVersion? knownVersion,
+            out ConfigVersion? droppedVersion)
         {
-            BucketConfig? config = null;
-            if (GetResponseStatus() == ResponseStatus.VBucketBelongsToAnotherServer && Data.Length > 0 && Header.DataType == DataType.Json)
+            droppedVersion = null;
+            if (GetResponseStatus() != ResponseStatus.VBucketBelongsToAnotherServer)
             {
-                // TODO:  Handle DataType.Snappy when Snappy-everywhere is implemented.
-                var offset = Header.BodyOffset;
-                var length = Header.TotalLength - Header.BodyOffset;
-
-                //Override any flags settings since the body of the response has changed to a config
-                config = transcoder.Decode<BucketConfig>(Data.Slice(offset, length), new Flags
-                {
-                    Compression = Compression.None,
-                    DataFormat = DataFormat.Json,
-                    TypeCode = TypeCode.Object
-                }, OpCode);
+                return null;
             }
-            return config;
+
+            var offset = Header.BodyOffset;
+            var length = Header.TotalLength - offset;
+            return length > 0
+                ? ConfigParser.ParseBucketConfig(Data.Slice(offset, length), Header.DataType, originHost, transcoder,
+                    OperationCompressor, Span, selector, receiptLog, source, BucketName, knownVersion,
+                    out droppedVersion)
+                : null;
         }
 
         /// <summary>
@@ -520,11 +746,11 @@ namespace Couchbase.Core.IO.Operations
 
         #region Writing
 
-        private OperationRequestHeader CreateHeader(DataType dataType) =>
+        internal OperationRequestHeader CreateHeader(DataType dataType) =>
             new()
             {
                 OpCode = OpCode,
-                VBucketId = VBucketId,
+                VBucketId = RequiresVBucketId ? VBucketId : null,
                 Opaque = Opaque,
                 Cas = Cas,
                 DataType = dataType
@@ -534,31 +760,63 @@ namespace Couchbase.Core.IO.Operations
         /// Writes the key to an <see cref="OperationBuilder"/>.
         /// </summary>
         /// <param name="builder">The builder.</param>
-        protected virtual void WriteKey(OperationBuilder builder)
+        /// <param name="collectionsEnabled">
+        /// Whether the connection this operation is being written for negotiated collections in
+        /// HELO, and will therefore read a leb128 collection ID from the start of the key.
+        /// </param>
+        internal virtual void WriteKey(OperationBuilder builder, bool collectionsEnabled)
         {
-            var buffer = builder.GetSpan(OperationHeader.MaxKeyLength + Leb128.MaxLength);
+            var keyLength = collectionsEnabled && RequiresCollectionId ?
+                OperationHeader.MaxKeyLength + Leb128.MaxLength :
+                OperationHeader.MaxKeyLength;
 
-            var length = WriteKey(buffer);
+            var buffer = builder.GetSpan(keyLength);
+
+            var length = WriteKey(buffer, collectionsEnabled);
 
             builder.Advance(length);
         }
 
         /// <summary>
-        /// Write the <see cref="Key"/>, with <see cref="Cid"/> if present, to a buffer.
+        /// Write the <see cref="Key"/> to a buffer, prefixed with the leb128 <see cref="Cid"/> when
+        /// the connection has negotiated collections and this operation addresses a document.
         /// </summary>
         /// <param name="buffer">Target buffer.</param>
+        /// <param name="collectionsEnabled">
+        /// Whether the connection this operation is being written for negotiated collections in
+        /// HELO, and will therefore read a leb128 collection ID from the start of the key.
+        /// </param>
         /// <returns>Number of bytes written.</returns>
-        protected int WriteKey(Span<byte> buffer)
+        protected int WriteKey(Span<byte> buffer, bool collectionsEnabled)
         {
             var length = 0;
 
-            //Default collection does not need the CID
-            if (Cid.HasValue)
+            //Whether the server parses a leb128 collection ID at offset 0 is fixed by what this
+            //connection negotiated in HELO, not by whether we happen to be holding a CID. Deciding
+            //it from client-side state is what corrupted document keys in NCBC-4146, in both
+            //directions: a prefix the server does not parse becomes part of the document ID, and a
+            //missing prefix makes the server read the first byte of the key as the collection.
+            if (collectionsEnabled && RequiresCollectionId)
             {
+                if (!Cid.HasValue)
+                {
+                    ThrowHelper.ThrowMissingCollectionIdException(OpCode);
+                }
+
                 length += Leb128.Write(buffer, Cid.GetValueOrDefault());
             }
 
             length += ByteConverter.FromString(Key, buffer.Slice(length));
+
+            if (length > OperationHeader.MaxKeyLength)
+            {
+                //The key field carries the collection ID as well as the document ID, so the prefix
+                //eats into the same 250 byte budget - a 250 byte key does not fit once a CID is
+                //prepended. The Key setter only validates the document ID on its own, so this used
+                //to surface from OperationHeader.KeyLength as a bare ArgumentOutOfRangeException
+                //from inside the write path. Java validates the same way, prefix included.
+                ThrowHelper.ThrowKeyTooLongForCollectionIdException(length);
+            }
 
             return length;
         }
@@ -567,7 +825,7 @@ namespace Couchbase.Core.IO.Operations
         /// Writes the extras to an <see cref="OperationBuilder"/>.
         /// </summary>
         /// <param name="builder">The builder.</param>
-        protected virtual void WriteExtras(OperationBuilder builder)
+        internal virtual void WriteExtras(OperationBuilder builder)
         {
         }
 
@@ -583,7 +841,7 @@ namespace Couchbase.Core.IO.Operations
         /// Writes the body to an <see cref="OperationBuilder"/>.
         /// </summary>
         /// <param name="builder">The builder.</param>
-        protected virtual void WriteBody(OperationBuilder builder)
+        internal virtual void WriteBody(OperationBuilder builder)
         {
         }
 
@@ -611,6 +869,7 @@ namespace Couchbase.Core.IO.Operations
             _lastDispatchedTo = connection.RemoteHost;
 
             using var encodingSpan = Span.EncodingSpan();
+            MarkPhase(RequestPhase.Encode);
             BeginSend();
 
             var builder = OperationBuilderPool.Get();
@@ -622,7 +881,7 @@ namespace Couchbase.Core.IO.Operations
                 WriteExtras(builder);
 
                 builder.AdvanceToSegment(OperationSegment.Key);
-                WriteKey(builder);
+                WriteKey(builder, connection.ServerFeatures.Collections);
 
                 builder.AdvanceToSegment(OperationSegment.Body);
                 WriteBody(builder);
@@ -650,6 +909,8 @@ namespace Couchbase.Core.IO.Operations
 
                 connection.AddTags(_dispatchSpan);
 
+                // The wait for a write slot and the write lock, up to MarkDispatched.
+                MarkPhase(RequestPhase.Queue);
                 await connection.SendAsync(buffer, this, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
@@ -691,6 +952,7 @@ namespace Couchbase.Core.IO.Operations
                 }
             }
 
+            EndPhase();
             _valueTaskSource.SetException(ex);
             return true;
         }
@@ -703,13 +965,19 @@ namespace Couchbase.Core.IO.Operations
             if (prevCompleted == 1)
             {
                 data.Dispose();
+
+                // The timeout can land after the connection read the response and before it handed it over here.
+                TryRecordOrphanLatency();
+
                 return;
             }
 
-            var status = (ResponseStatus) ByteConverter.ToInt16(data.Memory.Span.Slice(HeaderOffsets.Status));
-
             try
             {
+                // Inside the try: _isCompleted is already set, so if this read throws (for example on a buffer
+                // that was freed), only the catch below can still fail the operation.
+                var status = (ResponseStatus) ByteConverter.ToInt16(data.Memory.Span.Slice(HeaderOffsets.Status));
+
                 if (status == ResponseStatus.Success
                     || status == ResponseStatus.VBucketBelongsToAnotherServer
                     || status == ResponseStatus.AuthenticationContinue
@@ -741,19 +1009,20 @@ namespace Couchbase.Core.IO.Operations
                         Timeout.TotalMilliseconds.ToStringInvariant()!);
                 }
 
-                _valueTaskSource.SetResult(status);
+                if (_phases is { InPhase: true } phases)
+                {
+                    CompleteTimed(phases, status);
+                }
+                else
+                {
+                    _valueTaskSource.SetResult(status);
+                }
             }
             catch (Exception ex)
             {
                 TrySetException(ex, true);
                 data.Dispose();
             }
-        }
-
-        /// <inheritdoc />
-        public bool WasNmvb()
-        {
-            return Header.Status == ResponseStatus.VBucketBelongsToAnotherServer;
         }
 
         public long? LastServerDuration { get; protected set; }
@@ -776,6 +1045,9 @@ namespace Couchbase.Core.IO.Operations
         }
 
         public ConfigVersion? ConfigVersion { get; set; }
+
+        /// <inheritdoc />
+        public ConfigVersion? NotMyVBucketConfigVersion { get; set; }
 
         #endregion
 
@@ -806,6 +1078,12 @@ namespace Couchbase.Core.IO.Operations
             _stopwatch.Stop();
             var elapsed = _stopwatch.Elapsed;
 #endif
+
+            // Set span status and retry count per RFC 67
+            Span.SetStatus(errorType == null
+                ? RequestSpanStatusCode.Ok
+                : RequestSpanStatusCode.Error);
+            Span.SetAttribute(OuterRequestSpans.Attributes.Retries, Attempts);
 
             MetricTracker.KeyValue.TrackOperation(this, elapsed, errorType);
         }

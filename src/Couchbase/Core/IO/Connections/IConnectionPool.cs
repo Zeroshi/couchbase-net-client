@@ -39,6 +39,18 @@ namespace Couchbase.Core.IO.Connections
         public int PendingSends { get; }
 
         /// <summary>
+        /// True until a connection of the pool finishes its setup for the first time. It stays false after that,
+        /// also when the pool loses every connection.
+        /// </summary>
+        bool IsAwaitingFirstConnection { get; }
+
+        /// <summary>
+        /// True while <see cref="IsAwaitingFirstConnection"/> is true and a connect attempt has ended in a failure.
+        /// A cancel or a dispose is no failure. A refused bucket select is one.
+        /// </summary>
+        bool HasFailedFirstConnect { get; }
+
+        /// <summary>
         /// Initialize the connection pool, opening initial connections and generally preparing the pool for use.
         /// </summary>
         /// <param name="cancellationToken">Cancellation token.</param>\
@@ -49,11 +61,17 @@ namespace Couchbase.Core.IO.Connections
         /// Send an operation via a connection in the pool.
         /// </summary>
         /// <param name="op"><see cref="IOperation"/> to send.</param>
-        /// <param name="cancellationToken">Cancellation token which cancels the send. The operation is unaffected if cancelled.</param>
+        /// <param name="cancellationToken">Cancellation token which cancels the send. A write it cancels also closes the connection, which fails the operations in flight on it.</param>
         /// <returns>Task to observe for completion.</returns>
         /// <remarks>
+        /// <para>
         /// Completion of the returned task indicates that the operation has been either sent or queued to be sent.
         /// The operation will be marked as complete when a response is received.
+        /// </para>
+        /// <para>
+        /// A pool with no connection may throw <see cref="Couchbase.Core.Exceptions.KeyValue.SocketNotAvailableException"/>
+        /// instead of queueing the operation.
+        /// </para>
         /// </remarks>
         Task SendAsync(IOperation op, CancellationToken cancellationToken = default);
 
@@ -62,7 +80,7 @@ namespace Couchbase.Core.IO.Connections
         /// When the operation is not queued the task will block waiting for the send to complete.
         /// </summary>
         /// <param name="op"><see cref="IOperation"/> to send.</param>
-        /// <param name="cancellationToken">Cancellation token which cancels the send. The operation is unaffected if cancelled.</param>
+        /// <param name="cancellationToken">Cancellation token which cancels the send. A write it cancels also closes the connection, which fails the operations in flight on it.</param>
         /// <returns>True if sent immediately, or false if queued.</returns>
         /// <remarks>
         /// <para>
@@ -73,6 +91,10 @@ namespace Couchbase.Core.IO.Connections
         /// This cannot jump an operation in line in front of an already-started write, it may block waiting for another
         /// write to complete before sending this operation. Also, if multiple operations are sent simultaneously via
         /// TrySendImmediatelyAsync they may block each other waiting for a connection to become available.
+        /// </para>
+        /// <para>
+        /// A pool with no live connection may throw <see cref="Couchbase.Core.Exceptions.KeyValue.SocketNotAvailableException"/>
+        /// instead of queueing the operation.
         /// </para>
         /// </remarks>
         Task<bool> TrySendImmediatelyAsync(IOperation op, CancellationToken cancellationToken = default);
@@ -85,13 +107,6 @@ namespace Couchbase.Core.IO.Connections
         /// Should be overriden by any derived class which supports rescaling connections.
         /// </remarks>
         ValueTask<IAsyncDisposable> FreezePoolAsync(CancellationToken cancellationToken = default);
-
-        /// <summary>
-        /// Selects the bucket for all connections on the pool.
-        /// </summary>
-        /// <param name="name">The bucket name.</param>
-        /// <param name="cancellationToken">The cancellation token.</param>
-        Task SelectBucketAsync(string name, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Returns a snapshot in time list of the current connections in the pool.
@@ -109,6 +124,11 @@ namespace Couchbase.Core.IO.Connections
         /// Not freezing first so will have unexpected results.
         /// </remarks>
         Task ScaleAsync(int delta);
+
+        /// <summary>
+        /// Disposes the pool, giving the reason that its connections are closed (RFC 0087).
+        /// </summary>
+        void Dispose(KvConnectionEnding ending);
     }
 }
 

@@ -1,10 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
-using System.Linq;
 using System.Net;
-using System.Runtime.CompilerServices;
 
 #nullable enable
 
@@ -65,22 +62,9 @@ internal class ClusterNodeList : IEnumerable<IClusterNode>
     {
         lock (_syncObj)
         {
-            var removeCount = _nodes.RemoveWhere(x =>
-                x.EndPoint == nodeToRemove.EndPoint
-                && x.BucketName == nodeToRemove.BucketName);
+            // By reference, as nodes with no K/V service can share an endpoint and owner.
+            var removeCount = _nodes.RemoveWhere(x => ReferenceEquals(x, nodeToRemove));
             return removeCount > 0;
-        }
-    }
-
-    public IList<IClusterNode> Clear(IBucket bucket)
-    {
-        lock (_nodes)
-        {
-            var removed = new List<IClusterNode>(_nodes.Where(x=>x.Owner == bucket));
-
-            _nodes.RemoveWhere(x => x.Owner == bucket);
-
-            return removed;
         }
     }
 
@@ -98,24 +82,6 @@ internal class ClusterNodeList : IEnumerable<IClusterNode>
 
             return removed;
         }
-    }
-
-    /// <summary>
-    /// Gets a node from the collection by <see cref="IPEndPoint"/>, if present.
-    /// </summary>
-    /// <param name="endPoint"><see cref="IPEndPoint"/> to find.</param>
-    /// <param name="bucketName">The bucketName that may be the owner.</param>
-    /// <param name="node">Node found, if any.</param>
-    /// <returns>True if the node was found.</returns>
-    /// <remarks>
-    /// Optimized to be low-lock.
-    /// </remarks>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool TryGet(HostEndpointWithPort endPoint, string bucketName, [NotNullWhen(true)] out IClusterNode? node)
-    {
-        // ReSharper disable once InconsistentlySynchronizedField
-       node = _nodes.FirstOrDefault(x => x.EndPoint == endPoint && x.BucketName == bucketName);
-       return node != null;
     }
 
     /// <inheritdoc />

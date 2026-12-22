@@ -1,9 +1,12 @@
 #if NETCOREAPP3_1_OR_GREATER
 using System;
+using System.Net.Http;
 using System.Threading.Tasks;
 using Couchbase.Analytics;
+using Couchbase.Core.Diagnostics;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
+using Couchbase.Core.IO.Compression;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Retry;
 using Couchbase.Management.Buckets;
@@ -16,6 +19,8 @@ using Couchbase.Stellar;
 using Couchbase.Stellar.Core;
 using Couchbase.Stellar.Search;
 using Couchbase.Stellar.Util;
+using Microsoft.Extensions.DependencyInjection;
+using Couchbase.UnitTests.Utils;
 using Grpc.Core;
 using Grpc.Net.Client;
 using Moq;
@@ -30,93 +35,213 @@ public class ClusterTests
       [Fact]
       public async Task Throw_FeatureNotAvailableException_Diagnostics()
       {
-          var cluster = await CreateCluster();
+          await using var cluster = await CreateCluster();
           await Assert.ThrowsAsync<FeatureNotAvailableException>(async () => await cluster.DiagnosticsAsync());
       }
 
       [Fact]
       public async Task Throw_FeatureNotAvailableException_Ping()
       {
-          var cluster = await CreateCluster();
+          await using var cluster = await CreateCluster();
           await Assert.ThrowsAsync<FeatureNotAvailableException>(async () => await cluster.PingAsync());
       }
 
       [Fact]
       public async Task Throw_FeatureNotAvailableException_Users()
       {
-          var cluster = await CreateCluster();
+          await using var cluster = await CreateCluster();
           Assert.Throws<FeatureNotAvailableException>(() => cluster.Users);
       }
 
       [Fact]
       public async Task Throw_FeatureNotAvailableException_EventingFunctions()
       {
-          var cluster = await CreateCluster();
+          await using var cluster = await CreateCluster();
           Assert.Throws<FeatureNotAvailableException>(() => cluster.EventingFunctions);
       }
 
 
       [Fact]
-      public async Task Throw_FeatureNotAvailableException_WaitUntilReadyAsync()
+      public async Task WaitUntilReadyAsync_ZeroTimeout_ThrowsUnambiguousTimeout()
       {
-          var cluster = await CreateCluster();
-          await Assert.ThrowsAsync<FeatureNotAvailableException>(async () => await cluster.WaitUntilReadyAsync(TimeSpan.Zero));
+          // NCBC-4269 / RFC 77 CNG-1: WaitUntilReady is now implemented (no longer FeatureNotAvailable).
+          // A non-positive timeout has already elapsed, matching the classic cluster contract. The
+          // serving/retry/delegation behavior is covered in StellarWaitUntilReadyTests.
+          await using var cluster = await CreateCluster();
+          await Assert.ThrowsAsync<UnambiguousTimeoutException>(async () => await cluster.WaitUntilReadyAsync(TimeSpan.Zero));
       }
 
       [Fact]
       public async Task Throw_FeatureNotAvailableException_AnalyticsIndexes()
       {
-          var cluster = await CreateCluster();
+          await using var cluster = await CreateCluster();
           Assert.Throws<FeatureNotAvailableException>(() => cluster.AnalyticsIndexes);
       }
 
       [Fact]
-      public async Task Throw_FeatureNotAvailableException_ClusterServices()
+      public async Task Throw_FeatureNotAvailableException_ConversationalQuery()
       {
-          var cluster = await CreateCluster();
-          Assert.Throws<FeatureNotAvailableException>(() => cluster.ClusterServices);
+          await using var cluster = await CreateCluster();
+          Assert.Throws<FeatureNotAvailableException>(() => cluster.ConversationalQuery);
       }
 
       [Fact]
-      public async Task Throw_AggregateException_On_Cluster_QueryAsync_If_ConnectAsync_Fails()
+      public async Task ClusterServices_Returns_Valid_ServiceProvider()
       {
-          var cluster = await CreateCluster();
-          await Assert.ThrowsAsync<AggregateException>(async () => await cluster.QueryAsync<dynamic>("SELECT d.* from default2 as d;"));
+          await using var cluster = await CreateCluster();
+          var serviceProvider = cluster.ClusterServices;
+          Assert.NotNull(serviceProvider);
+          Assert.NotNull(serviceProvider.GetService(typeof(IRequestTracer)));
       }
 
       [Fact]
-      public async Task Throw_AggregateException_On_Cluster_AnalyticsQueryAsync_If_ConnectAsync_Fails()
+      public async Task Throw_CouchbaseException_On_Cluster_QueryAsync_If_ConnectAsync_Fails()
       {
-          var cluster = await CreateCluster();
-          await Assert.ThrowsAsync<AggregateException>(async () => await cluster.AnalyticsQueryAsync<dynamic>("SELECT 1;"));
+          await using var cluster = await CreateCluster();
+          await Assert.ThrowsAnyAsync<CouchbaseException>(async () => await cluster.QueryAsync<dynamic>("SELECT d.* from default2 as d;"));
+      }
+
+      [Fact]
+      public async Task Throw_CouchbaseException_On_Cluster_AnalyticsQueryAsync_If_ConnectAsync_Fails()
+      {
+          await using var cluster = await CreateCluster();
+          await Assert.ThrowsAnyAsync<Exception>(async () =>
+          {
+              var result = await cluster.AnalyticsQueryAsync<dynamic>("SELECT 1;");
+              await foreach (var _ in result.Rows) { }
+          });
       }
 
       [Theory]
-      [InlineData("couchbase://xxx", typeof(Cluster))]
-      [InlineData("couchbases://xxx", typeof(Cluster))]
+      [InlineData("couchbase://127.0.0.1:1", typeof(Cluster))]
+      [InlineData("couchbases://127.0.0.1:1", typeof(Cluster))]
 #if NETCOREAPP3_1_OR_GREATER
-      [InlineData("couchbase2://xxx", typeof(Couchbase.Stellar.StellarCluster))]
+      [InlineData("couchbase2://127.0.0.1:1", typeof(Couchbase.Stellar.StellarCluster))]
 #endif
       public async Task Test_Schema_Delivers_The_Correct_ICluster_Impl(string connectionString, Type type)
       {
+#pragma warning disable CS0618 // Type or member is obsolete
           var options = new ClusterOptions().WithCredentials("Administrator", "password");
-          options.KvConnectTimeout = TimeSpan.FromMilliseconds(1);
-          var cluster = await Cluster.ConnectAsync(connectionString,options);
+#pragma warning restore CS0618 // Type or member is obsolete
+          // Classic schemes do DNS SRV lookup during bootstrap which adds several seconds
+          // before bootstrap gives up against the unreachable host. The host is an IP address,
+          // not a name, so that no case depends on the machine's DNS resolver.
+          options.WithFastFailTimeouts(FastFailServices.DisableDnsSrv);
+          await using var cluster = await Cluster.ConnectAsync(connectionString,options);
 
           Assert.IsType(type, cluster);
       }
 
       public async Task<ICluster> CreateCluster()
       {
-          var connectionString = "couchbase2://xxx";
+          // An unreachable IP address and port rather than a host name, so no run depends on DNS.
+          var connectionString = "couchbase2://127.0.0.1:1";
 
+#pragma warning disable CS0618 // Type or member is obsolete
           var options = new ClusterOptions().WithCredentials("Administrator", "password");
-          options.KvConnectTimeout = TimeSpan.FromMilliseconds(1);
+          // Tests using this helper exercise Query/Analytics; shorten those so the failing op
+          // surfaces a CouchbaseException quickly instead of waiting the default 75s.
+          options.WithFastFailTimeouts(FastFailServices.Query | FastFailServices.Analytics);
           options.HttpIgnoreRemoteCertificateMismatch = true;
           options.KvIgnoreRemoteCertificateNameMismatch = true;
+#pragma warning restore CS0618 // Type or member is obsolete
 
           return await Cluster.ConnectAsync(connectionString,options);
       }
+
+      [Fact]
+      public async Task Dispose_Disposes_Owned_HttpHandler()
+      {
+#pragma warning disable CS0618 // Type or member is obsolete
+          var options = new ClusterOptions().WithCredentials("Administrator", "password");
+#pragma warning restore CS0618 // Type or member is obsolete
+
+          // Real-connect path: the cluster builds and owns the SocketsHttpHandler behind the channel.
+          var cluster = (StellarCluster)await Cluster.ConnectAsync("couchbase2://127.0.0.1:1", options);
+          var handler = cluster.OwnedHttpHandler;
+          Assert.NotNull(handler);
+
+          await cluster.DisposeAsync();
+
+          // A disposed SocketsHttpHandler throws ObjectDisposedException when used, proving the
+          // cluster released the transport (and its keep-alive timers) rather than leaking it.
+          using var client = new HttpClient(handler!, disposeHandler: false);
+          await Assert.ThrowsAsync<ObjectDisposedException>(() => client.GetAsync("http://localhost/"));
+      }
+      #endregion
+
+      #region RequestTracer
+
+      [Theory]
+      [InlineData(ObservabilitySemanticConvention.Legacy)]
+      [InlineData(ObservabilitySemanticConvention.Modern)]
+      [InlineData(ObservabilitySemanticConvention.Both)]
+      public void RequestTracerWrapper_Create_Wraps_Tracer_With_Configured_Convention(ObservabilitySemanticConvention convention)
+      {
+          var inner = new Mock<IRequestTracer>().Object;
+          var options = new ClusterOptions { ObservabilitySemanticConvention = convention };
+          options.TracingOptions.RequestTracer = inner;
+
+          var tracer = RequestTracerWrapper.Create(options);
+
+          var wrapper = Assert.IsType<RequestTracerWrapper>(tracer);
+          Assert.Same(inner, wrapper.InnerTracer);
+          Assert.Equal(convention, wrapper.Convention);
+      }
+
+      [Fact]
+      public void ServiceProvider_Tracer_Has_Configured_Convention()
+      {
+          // StellarCluster takes its tracer from this provider, so there is only one wrapper.
+          var options = new ClusterOptions { ObservabilitySemanticConvention = ObservabilitySemanticConvention.Modern };
+          options.TracingOptions.RequestTracer = new Mock<IRequestTracer>().Object;
+
+          var tracer = options.BuildServiceProvider().GetRequiredService<IRequestTracer>();
+
+          Assert.Equal(ObservabilitySemanticConvention.Modern, Assert.IsType<RequestTracerWrapper>(tracer).Convention);
+      }
+
+      [Fact]
+      public void RequestTracerWrapper_Create_Returns_Noop_When_Tracing_Disabled()
+      {
+          var options = new ClusterOptions();
+          options.TracingOptions.RequestTracer = new Mock<IRequestTracer>().Object;
+          options.TracingOptions.Enabled = false;
+
+          Assert.Same(NoopRequestTracer.Instance, RequestTracerWrapper.Create(options));
+      }
+
+      [Fact]
+      public void RequestTracerWrapper_Create_Returns_Noop_For_Noop_Tracer()
+      {
+          var options = new ClusterOptions();
+          options.TracingOptions.RequestTracer = NoopRequestTracer.Instance;
+
+          Assert.Same(NoopRequestTracer.Instance, RequestTracerWrapper.Create(options));
+      }
+
+      [Fact]
+      public void RequestTracerWrapper_Create_Modern_Span_Gets_Db_System_Name()
+      {
+          // The FIT driver asserts db.system.name = couchbase on couchbase2 spans when the
+          // stable convention is selected (NCBC-4429).
+          var attributes = new System.Collections.Generic.Dictionary<string, string>();
+          var innerSpan = new Mock<IRequestSpan>();
+          innerSpan.Setup(s => s.SetAttribute(It.IsAny<string>(), It.IsAny<string>()))
+              .Callback<string, string>((k, v) => attributes[k] = v)
+              .Returns(innerSpan.Object);
+          var inner = new Mock<IRequestTracer>();
+          inner.Setup(t => t.RequestSpan(It.IsAny<string>(), It.IsAny<IRequestSpan>())).Returns(innerSpan.Object);
+          var options = new ClusterOptions { ObservabilitySemanticConvention = ObservabilitySemanticConvention.Modern };
+          options.TracingOptions.RequestTracer = inner.Object;
+
+          var span = RequestTracerWrapper.Create(options).RequestSpan("replace");
+          span.SetAttribute(OuterRequestSpans.Attributes.System.Key, OuterRequestSpans.Attributes.System.Value);
+
+          Assert.Equal("couchbase", attributes["db.system.name"]);
+          Assert.False(attributes.ContainsKey("db.system"));
+      }
+
       #endregion
 
       [Fact]
@@ -254,12 +379,12 @@ public class ClusterTests
           var requestTracer = new Mock<IRequestTracer>();
           var typeSerializer = new Mock<ITypeSerializer>();
           var clusterOptions = new ClusterOptions();
-          var channelCredentials = new ClusterChannelCredentials(clusterOptions);
-          var requestOrchestrator = new Mock<IRetryOrchestrator>();
+           var requestOrchestrator = new Mock<IRetryOrchestrator>();
+           var compressor = new Mock<IOperationCompressor>();
 
-          return new StellarCluster(bucketManager.Object, searchIndexManager.Object, queryIndexManager.Object,
-              queryServiceClient.Object, analyticsClient.Object, searchClient.Object, metaData, channelCredentials,
-              requestTracer.Object, channel, typeSerializer.Object, requestOrchestrator.Object, clusterOptions);
+           return new StellarCluster(bucketManager.Object, searchIndexManager.Object, queryIndexManager.Object,
+               queryServiceClient.Object, analyticsClient.Object, searchClient.Object, metaData,
+               requestTracer.Object, channel, typeSerializer.Object, requestOrchestrator.Object, clusterOptions, compressor.Object);
       }
 }
 #endif

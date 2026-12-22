@@ -1,6 +1,5 @@
 using System;
 using Couchbase.Core;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.Configuration.Server;
 using Couchbase.Core.Configuration.Server.Streaming;
 using Couchbase.Core.DI;
@@ -29,20 +28,19 @@ namespace Couchbase.UnitTests.Core.DI
             // Arrange
 
             var bucketFactory = new BucketFactory(
-                new ClusterContext(),
+                new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")),
                 new Mock<IScopeFactory>().Object,
                 new Mock<IRetryOrchestrator>().Object,
                 new Mock<IVBucketKeyMapperFactory>().Object,
                 new Mock<IKetamaKeyMapperFactory>().Object,
                 new Mock<ILogger<CouchbaseBucket>>().Object,
                 new Mock<ILogger<MemcachedBucket>>().Object,
-                new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object,
+                new Redactor(RedactionLevel.None),
                 NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
                 new Mock<IHttpClusterMapFactory>().Object,
-                new Mock<IConfigPushHandlerFactory>().Object);
+                new Mock<IConfigRefresherFactory>().Object);
 
                 // Act
 
@@ -60,20 +58,19 @@ namespace Couchbase.UnitTests.Core.DI
             // Arrange
 
             var bucketFactory = new BucketFactory(
-                new ClusterContext(),
+                new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")),
                 new Mock<IScopeFactory>().Object,
                 new Mock<IRetryOrchestrator>().Object,
                 new Mock<IVBucketKeyMapperFactory>().Object,
                 new Mock<IKetamaKeyMapperFactory>().Object,
                 new Mock<ILogger<CouchbaseBucket>>().Object,
                 new Mock<ILogger<MemcachedBucket>>().Object,
-                new TypedRedactor(RedactionLevel.None),
-                new Mock<IBootstrapperFactory>().Object,
+                new Redactor(RedactionLevel.None),
                 NoopRequestTracer.Instance,
                 new Mock<IOperationConfigurator>().Object,
                 new BestEffortRetryStrategy(),
                 new Mock<IHttpClusterMapFactory>().Object,
-                new Mock<IConfigPushHandlerFactory>().Object);
+                new Mock<IConfigRefresherFactory>().Object);
 
             // Act/Assert
 

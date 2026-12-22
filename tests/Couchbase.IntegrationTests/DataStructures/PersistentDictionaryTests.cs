@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Couchbase.Core.Logging;
 using Couchbase.DataStructures;
 using Couchbase.IntegrationTests.Fixtures;
+using Couchbase.Test.Common.Fixtures;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Xunit;
@@ -65,8 +66,8 @@ namespace Couchbase.IntegrationTests.DataStructures
 
         private async Task<IPersistentDictionary<Foo>> GetPersistentDictionary([CallerMemberName] string id = "")
         {
-            var collection = await _fixture.GetDefaultCollectionAsync().ConfigureAwait(false);
-            return new PersistentDictionary<Foo>(collection, $"{nameof(PersistentDictionaryTests)}-{id}", new Mock<ILogger>().Object, new Mock<IRedactor>().Object);
+            var collection = await _fixture.GetDefaultCollectionAsync();
+            return new PersistentDictionary<Foo>(collection, $"{nameof(PersistentDictionaryTests)}-{id}", new Mock<ILogger>().Object, new Redactor(RedactionLevel.None));
         }
 
         [Fact]
@@ -125,7 +126,7 @@ namespace Couchbase.IntegrationTests.DataStructures
         {
             var dict = await GetPersistentDictionary();
 
-            await dict.ClearAsync().ConfigureAwait(false);
+            await dict.ClearAsync();
             await dict.AddAsync("Fred", new Foo { Name = "Tom", Age = 50 });
             await dict.AddAsync("Bill", new Foo { Name = "Dick", Age = 30 });
 
@@ -140,7 +141,7 @@ namespace Couchbase.IntegrationTests.DataStructures
         {
             var dict = await GetPersistentDictionary();
 
-            await dict.ClearAsync().ConfigureAwait(false);
+            await dict.ClearAsync();
             await dict.AddAsync("Fred", new Foo { Name = "Tom", Age = 50 });
             await dict.AddAsync("Bill", new Foo { Name = "Dick", Age = 30 });
 

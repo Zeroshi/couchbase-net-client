@@ -21,6 +21,7 @@ namespace Couchbase.Core.IO.Connections
         // of a dictionary and allows lock-free operations using Interlocked. However, a ConcurrentDictionary may outperform
         // this approach if the maximum is large due to the cost of iterating the list. If we find the need for large maximums
         // we should reevaluate the approach.
+        private readonly TimeProvider _timeProvider;
         private readonly ConcurrentDictionary<uint, AsyncStateBase> _statesInFlight = new();
 
         // Limits the number of in-flight operations in a non-blocking manner. Operations should be added to the collection only
@@ -54,8 +55,12 @@ namespace Couchbase.Core.IO.Connections
         /// <param name="maximumOperations">Maximum number of operations which may be in-flight.</param>
         /// <param name="timeout">Timeout after which an operation is canceled.</param>
         /// <param name="cleanupInterval">How frequently the in flight set is scanned for orphaned operations.</param>
-        public InFlightOperationSet(int maximumOperations, TimeSpan timeout, TimeSpan? cleanupInterval = null)
+        /// <param name="timeProvider">The clock of the cleanup interval and of the wait for operations to complete.
+        /// Defaults to the system clock.</param>
+        public InFlightOperationSet(int maximumOperations, TimeSpan timeout, TimeSpan? cleanupInterval = null,
+            TimeProvider? timeProvider = null)
         {
+            _timeProvider = timeProvider ?? TimeProvider.System;
             if (maximumOperations <= 0)
             {
                 ThrowHelper.ThrowArgumentOutOfRangeException(nameof(maximumOperations));
@@ -108,7 +113,23 @@ namespace Couchbase.Core.IO.Connections
                 ThrowHelper.ThrowArgumentNullException(nameof(state));
             }
 
-            await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // Also wait on the set's lifetime. Dispose (the connection closing) cancels it before disposing the
+            // semaphore, and SemaphoreSlim.Dispose drops pending waiters without completing them. The pool's send
+            // path passes no token, so without this a send waiting for a slot on a closing connection never
+            // completes, and neither does the connection's processor, so the connection is never replaced.
+            var lifetime = GetLifetimeToken();
+            using var linked = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime)
+                : null;
+            try
+            {
+                await _semaphore.WaitAsync(linked?.Token ?? lifetime).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                // Not sent, so the operation can safely be retried on another connection.
+                ThrowHelper.ThrowSocketNotAvailableException(nameof(InFlightOperationSet));
+            }
 
             if (!_statesInFlight.TryAdd(state.Opaque, state))
             {
@@ -116,6 +137,26 @@ namespace Couchbase.Core.IO.Connections
                 // release the semaphore so we don't leak.
 
                 _semaphore.Release();
+            }
+        }
+
+        private CancellationToken GetLifetimeToken()
+        {
+            var cts = _cts;
+            if (cts is null)
+            {
+                ThrowHelper.ThrowSocketNotAvailableException(nameof(InFlightOperationSet));
+            }
+
+            try
+            {
+                return cts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose cancels before it disposes, so a disposed source means the set is closed.
+                ThrowHelper.ThrowSocketNotAvailableException(nameof(InFlightOperationSet));
+                return default;
             }
         }
 
@@ -169,7 +210,7 @@ namespace Couchbase.Core.IO.Connections
 
             var allStatesTask = Task.WhenAll(completionTasks);
 
-            var waitTask = await Task.WhenAny(allStatesTask, Task.Delay(timeout)).ConfigureAwait(false);
+            var waitTask = await Task.WhenAny(allStatesTask, _timeProvider.Delay(timeout)).ConfigureAwait(false);
 
             if (waitTask != allStatesTask)
             {
@@ -194,7 +235,7 @@ namespace Couchbase.Core.IO.Connections
             {
                 try
                 {
-                    await Task.Delay(CleanupInterval, cancellationToken).ConfigureAwait(false);
+                    await _timeProvider.Delay(CleanupInterval, cancellationToken).ConfigureAwait(false);
 
                     if (Count == 0)
                     {
@@ -229,7 +270,10 @@ namespace Couchbase.Core.IO.Connections
                 cts.Dispose();
             }
 
-            _semaphore.Dispose();
+            // The semaphore is deliberately not disposed. A waiter cancelled above wakes asynchronously and must
+            // remove itself from the semaphore's waiter list; SemaphoreSlim.Dispose clears that list, and the waiter
+            // then awaits forever. Without AvailableWaitHandle (never used here) it holds no unmanaged resources.
+            // This also lets a late TryRemove release a slot without throwing ObjectDisposedException.
 
             foreach (var state in _statesInFlight.Values)
             {

@@ -2,7 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.IO.HTTP;
-using System.Text.Json;
+using Couchbase.Utils;
 
 namespace Couchbase.Core.Configuration.Server.Streaming
 {
@@ -11,6 +11,10 @@ namespace Couchbase.Core.Configuration.Server.Streaming
     /// </summary>
     internal abstract class HttpClusterMapBase
     {
+        /// <summary>
+        /// Fetches the config of a bucket over HTTP.
+        /// </summary>
+        /// <returns>The config, or null when the config is ignored as no node has an address on the picked network.</returns>
         public abstract Task<BucketConfig> GetClusterMapAsync(string bucketName, HostEndpoint hostEndpoint,
             CancellationToken cancellationToken);
     }
@@ -45,12 +49,11 @@ namespace Couchbase.Core.Configuration.Server.Streaming
             using (var response = await httpClient.GetAsync(uri.Uri, cancellationToken).ConfigureAwait(false))
             {
                 response.EnsureSuccessStatusCode();
-                var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-                var bucketConfig = await JsonSerializer
-                    .DeserializeAsync(stream, InternalSerializationContext.Default.BucketConfig, cancellationToken)
-                    .ConfigureAwait(false);
-                bucketConfig!.ReplacePlaceholderWithBootstrapHost(uri.Host);
-                return bucketConfig;
+                var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                return await ConfigParser.ParseBucketConfigAsync(stream, uri.Host, _context.NetworkSelector,
+                    _context.ConfigReceiptLog,
+                    new ConfigSource(new HostEndpointWithPort(uri.Host, uri.Port), ConfigSourceKind.HttpFetch),
+                    bucketName, cancellationToken).ConfigureAwait(false);
             }
         }
     }

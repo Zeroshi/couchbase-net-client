@@ -3,9 +3,11 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.IntegrationTests.Fixtures;
+using Couchbase.Test.Common.Fixtures;
 using Moq;
 using Newtonsoft.Json;
 using Xunit;
+#pragma warning disable CS0618 // Type or member is obsolete
 
 namespace Couchbase.IntegrationTests.Services.Views
 {
@@ -21,11 +23,11 @@ namespace Couchbase.IntegrationTests.Services.Views
         [Fact]
         public async Task Test_ViewQuery_HasKeys()
         {
-            var bucket = await _fixture.Cluster.BucketAsync("beer-sample").ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("beer-sample");
             var result = await bucket.ViewQueryAsync<string[], object>("beer", "brewery_beers", options =>
             {
                 options.Limit(10);
-            }).ConfigureAwait(false);
+            });
 
             var count = 0;
             await foreach (var row in result)
@@ -41,11 +43,11 @@ namespace Couchbase.IntegrationTests.Services.Views
         [Fact]
         public async Task Test_ViewQuery_HasValues()
         {
-            var bucket = await _fixture.Cluster.BucketAsync("beer-sample").ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("beer-sample");
             var result = await bucket.ViewQueryAsync<object, int>("beer", "by_location", options =>
             {
                 options.Limit(10);
-            }).ConfigureAwait(false);
+            });
 
             await foreach (var row in result)
             {
@@ -60,7 +62,7 @@ namespace Couchbase.IntegrationTests.Services.Views
             // Using an asynchronous view query within an MVC Web API action causes
             // a deadlock if you wait for the result synchronously.
 
-            var bucket = await _fixture.Cluster.BucketAsync("beer-sample").ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("beer-sample");
 
             var context = new Mock<SynchronizationContext>
             {
@@ -71,7 +73,9 @@ namespace Couchbase.IntegrationTests.Services.Views
             try
             {
                 bucket.ViewQueryAsync<dynamic, dynamic>("beer", "brewery_beers", options => options.Limit(1))
+#pragma warning disable xUnit1031
                     .Wait();
+#pragma warning restore xUnit1031
 
                 // If view queries are incorrectly awaiting on the current SynchronizationContext
                 // We will see calls to Post or Send on the mock
@@ -88,11 +92,11 @@ namespace Couchbase.IntegrationTests.Services.Views
         [Fact]
         public async Task Use_Streaming()
         {
-            var bucket = await _fixture.Cluster.BucketAsync("beer-sample").ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("beer-sample");
             var result = await bucket.ViewQueryAsync<object, object>("beer", "brewery_beers", options =>
             {
                 options.Limit(10);
-            }).ConfigureAwait(false);
+            });
 
             var count = 0;
             await foreach (var row in result)
@@ -109,13 +113,13 @@ namespace Couchbase.IntegrationTests.Services.Views
         [Fact]
         public async Task Can_Submit_Lots_of_Keys()
         {
-            var bucket = await _fixture.Cluster.BucketAsync("beer-sample").ConfigureAwait(false);
+            var bucket = await _fixture.Cluster.BucketAsync("beer-sample");
             await bucket.ViewQueryAsync<object, object>("beer", "brewery_beers",
                 options =>
                 {
                     options.Keys(Enumerable.Range(1, 1000).Select(i => $"key-{i}"));
 
-                }).ConfigureAwait(false);
+                });
         }
     }
 

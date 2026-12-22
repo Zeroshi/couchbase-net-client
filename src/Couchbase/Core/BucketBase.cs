@@ -17,25 +17,27 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Couchbase.Core.Bootstrapping;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
+using Couchbase.Core.IO.Connections;
 using Couchbase.Core.Logging;
+using Couchbase.Utils;
 
 #nullable enable
 
 namespace Couchbase.Core
 {
     [DebuggerDisplay("Name = {Name}, BucketType = {BucketType}")]
-    internal abstract partial class BucketBase : IBucket, IConfigUpdateEventSink, IBootstrappable
+    internal abstract partial class BucketBase : IBucket, IConfigUpdateEventSink
     {
         private ClusterState _clusterState;
         protected readonly IScopeFactory _scopeFactory;
         protected readonly ConcurrentDictionary<string, IScope> Scopes = new();
         private readonly ConcurrentDictionary<string, bool> _testedClusterCaps = new();
-        public readonly ClusterNodeCollection Nodes = new();
+        public readonly BucketNodeList Nodes = new();
         private readonly ILogger _logger;
         private volatile int _disposed;
+        private ConfigSnapshot _configSnapshot = ConfigSnapshot.Empty;
 
 #pragma warning disable CS8618 // Non-nullable field is uninitialized. Consider declaring as nullable.
         protected BucketBase() { }
@@ -46,14 +48,13 @@ namespace Couchbase.Core
             IScopeFactory scopeFactory,
             IRetryOrchestrator retryOrchestrator,
             ILogger logger,
-            TypedRedactor redactor,
-            IBootstrapperFactory bootstrapperFactory,
+            Redactor redactor,
             IRequestTracer tracer,
             IOperationConfigurator operationConfigurator,
             IRetryStrategy retryStrategy,
             BucketConfig config)
         {
-            CurrentConfig = config;
+            _configSnapshot = new ConfigSnapshot(config, null);
             Name = name ?? throw new ArgumentNullException(nameof(name));
             Context = context ?? throw new ArgumentNullException(nameof(context));
             _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
@@ -62,26 +63,35 @@ namespace Couchbase.Core
             Redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
             Tracer = tracer;
             RetryStrategy = retryStrategy ?? throw new ArgumentNullException(nameof(retryStrategy));
-            BootstrapperFactory = bootstrapperFactory ?? throw new ArgumentNullException(nameof(bootstrapperFactory));
-            Bootstrapper = bootstrapperFactory.Create(Context.ClusterOptions.BootstrapPollInterval);
         }
 
         protected IRetryStrategy RetryStrategy { get; }
-        public IBootstrapper Bootstrapper { get; }
-        public IBootstrapperFactory BootstrapperFactory { get; }
-        protected TypedRedactor Redactor { get; }
+        protected Redactor Redactor { get; }
         protected IRequestTracer Tracer { get; }
         public ILogger Logger => _logger;
         public ClusterContext Context { get; }
         public IRetryOrchestrator RetryOrchestrator { get; }
-        public BucketConfig? CurrentConfig { get; protected set; }
+
+        /// <summary>
+        /// Keeps <see cref="CurrentConfig"/> up to date over KV, or null when the bucket gets its config another way.
+        /// </summary>
+        internal virtual BucketConfigRefresher? Refresher => null;
+
+        /// <summary>
+        /// The current config and its key mapper. Read it once when one decision needs both.
+        /// </summary>
+        public ConfigSnapshot ConfigSnapshot
+        {
+            get => _configSnapshot;
+            // The snapshot is immutable, so one reference write publishes it whole to readers that take no lock.
+            protected set => Volatile.Write(ref _configSnapshot, value);
+        }
+
+        public BucketConfig? CurrentConfig => _configSnapshot.Config;
         protected Manifest? Manifest { get; set; }
-        public IKeyMapper? KeyMapper { get; protected set; }
+        public IKeyMapper? KeyMapper => _configSnapshot.KeyMapper;
 
-        protected bool Disposed => _disposed > 0;
-
-        //for propagating errors during bootstrapping
-        private readonly List<Exception> _deferredExceptions = new();
+        internal bool Disposed => _disposed > 0;
 
         public BucketType BucketType { get; protected set; }
 
@@ -98,7 +108,7 @@ namespace Couchbase.Core
 
         public virtual IScope Scope(string scopeName)
         {
-            LogScopeLookup(Redactor.UserData(scopeName));
+            LogScopeLookup(Redactor.MetaData(scopeName));
 
             return Scopes.GetOrAdd(scopeName, _createScopeAction ??= CreateScope);
         }
@@ -161,9 +171,11 @@ namespace Couchbase.Core
         #region Views
 
         /// <inheritdoc />
+        [Obsolete("The View service has been deprecated use the Query service instead.")]
         public abstract Task<IViewResult<TKey, TValue>> ViewQueryAsync<TKey, TValue>(string designDocument, string viewName,
             ViewOptions? options = default);
 
+        [Obsolete("The View service has been deprecated use the Query service instead.")]
         public abstract IViewIndexManager ViewIndexes { get; }
 
         #endregion
@@ -189,9 +201,8 @@ namespace Couchbase.Core
 
         public async Task<IPingReport> PingAsync(PingOptions? options = null)
         {
-            ThrowIfBootStrapFailed();
             options ??= new PingOptions();
-            return await DiagnosticsReportProvider.CreatePingReportAsync(Context, CurrentConfig, options)
+            return await DiagnosticsReportProvider.CreatePingReportAsync(Context, CurrentConfig, Name, options)
                 .ConfigureAwait(false);
         }
 
@@ -202,98 +213,50 @@ namespace Couchbase.Core
         /// <param name="options">The optional arguments.</param>
         public async Task WaitUntilReadyAsync(TimeSpan timeout, WaitUntilReadyOptions? options = null)
         {
-            options ??= new WaitUntilReadyOptions();
-            if (options?.DesiredStateValue == ClusterState.Offline)
-                throw new ArgumentException(nameof(options.DesiredStateValue));
-
-            var token = options?.CancellationTokenValue ?? new CancellationToken();
-            CancellationTokenSource? tokenSource = null;
-            if (token == CancellationToken.None)
+            if (timeout <= TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
             {
-                tokenSource = CancellationTokenSource.CreateLinkedTokenSource(token);
-                tokenSource.CancelAfter(timeout);
-                token = tokenSource.Token;
+                // Already timed out
+                throw new UnambiguousTimeoutException($"Timed out after {timeout}.");
             }
+
+            options ??= new WaitUntilReadyOptions();
+            if (options.DesiredStateValue == ClusterState.Offline)
+                throw new InvalidArgumentException(
+                    $"{nameof(ClusterState.Offline)} is not a valid desired state for WaitUntilReady.");
+
+            using var ctsp = CancellationTokenPairSourcePool.Shared.Rent(timeout, options.CancellationTokenValue);
+            var token = ctsp.Token;
 
             try
             {
-                token.ThrowIfCancellationRequested();
-                while (!token.IsCancellationRequested)
-                {
-                    var pingReport =
-                        await DiagnosticsReportProvider.CreatePingReportAsync(Context, CurrentConfig,
-                            new PingOptions
-                            {
-                                ServiceTypesValue = options?.EffectiveServiceTypes(Context).ToList()
-                            }).ConfigureAwait(false);
-
-                    var status = new Dictionary<string, bool>();
-                    foreach (var service in pingReport.Services)
-                    {
-                        var failures = service.Value.Any(x => x.State != ServiceState.Ok);
-                        if (failures)
-                        {
-                            //mark a service as failed
-                            status.Add(service.Key, failures);
-                        }
-                    }
-
-                    //everything is up
-                    if (status.Count == 0)
-                    {
-                        _clusterState = ClusterState.Online;
-                        return;
-                    }
-
-                    //determine if completely offline or degraded
-                    _clusterState = status.Count == pingReport.Services.Count ? ClusterState.Offline : ClusterState.Degraded;
-                    if (_clusterState == options?.DesiredStateValue)
-                    {
-                        return;
-                    }
-
-                    await Task.Delay(100, token).ConfigureAwait(false);
-                }
+                await WaitUntilReadyEvaluator.PollAsync(Context, options, Name,
+                    () => CurrentConfig,
+                    _ => new ValueTask<bool>(WaitUntilReadyEvaluator.HasTopology(CurrentConfig, Nodes)),
+                    state => _clusterState = state,
+                    _logger, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException e)
             {
-                throw new UnambiguousTimeoutException($"Timed out after {timeout}.", e);
+                if (ctsp.IsExternalCancellation)
+                {
+                    throw;
+                }
+                else
+                {
+                    throw new UnambiguousTimeoutException($"Timed out after {timeout}.", e);
+                }
             }
             catch (Exception e)
             {
                 throw new CouchbaseException("An error has occurred, see the inner exception for details.", e);
             }
-            finally
-            {
-                tokenSource?.Dispose();
-            }
         }
 
         #endregion
 
-        #region Bootstrap Error Handling and Propagation
+        #region Bootstrap and Capabilities
 
         internal abstract Task BootstrapAsync(IClusterNode node);
-
-        internal void CaptureException(Exception e)
-        {
-            var subject = this as IBootstrappable;
-            subject.DeferredExceptions.Add(e);
-        }
-
-        async Task IBootstrappable.BootStrapAsync()
-        {
-            await Context.RebootStrapAsync(Name).ConfigureAwait(false);
-        }
-
-        /// <summary>
-        /// Private implementation of <see cref="IBootstrappable.IsBootstrapped"/> which supports
-        /// inlining. The IBootstrappable implementation of IsBootstrapped cannot be inlined.
-        /// </summary>
-        private bool IsBootstrapped => _deferredExceptions.Count == 0;
-        bool IBootstrappable.IsBootstrapped => IsBootstrapped;
-
-        List<Exception> IBootstrappable.DeferredExceptions => _deferredExceptions;
 
         public bool SupportsCollections => HasCap(BucketCapabilities.COLLECTIONS);
 
@@ -302,38 +265,23 @@ namespace Couchbase.Core
         internal void AssertCap(string capability, string? message = null) =>
             CurrentConfig?.AssertBucketCap(capability, message);
 
-        /// <summary>
-        /// Throw an exception if the bucket is not bootstrapped successfully.
-        /// </summary>
-        internal void ThrowIfBootStrapFailed()
-        {
-            if (!IsBootstrapped)
-            {
-                ThrowBootStrapFailed();
-            }
-        }
-
-        /// <summary>
-        /// Throw am AggregateException with deferred bootstrap exceptions.
-        /// </summary>
-        /// <remarks>
-        /// This is a separate method from <see cref="ThrowIfBootStrapFailed"/> to allow that method to
-        /// be inlined for the fast, common path where there the bucket is bootstrapped.
-        /// </remarks>
-        private void ThrowBootStrapFailed()
-        {
-            throw new AggregateException($"Bootstrapping for bucket {Name} as failed.", _deferredExceptions);
-        }
-
         #endregion
+
+        /// <summary>
+        /// Why the bucket's KV connections are closed when it is disposed (RFC 0087).
+        /// </summary>
+        internal KvConnectionEnding CloseReason { get; set; } = KvConnectionEnding.BucketClosed;
 
         public virtual void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                LogDispose(Redactor.UserData(Name));
-                Bootstrapper?.Dispose();
-                Context.RemoveAllNodes(this);
+                LogDispose(Redactor.MetaData(Name));
+                foreach (var node in Nodes.Clear())
+                {
+                    node.Dispose(CloseReason);
+                }
+
                 Context.RemoveBucket(this);
             }
         }

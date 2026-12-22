@@ -7,6 +7,7 @@ using Couchbase.Core;
 using Couchbase.Core.Exceptions;
 using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.Core.IO.Operations;
+using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
 
 #nullable enable
@@ -15,16 +16,42 @@ namespace Couchbase.Utils
 {
     internal static class ThrowHelper
     {
+#if !NETCOREAPP6_0_OR_GREATER
+
+        extension(ArgumentNullException)
+        {
+            public static void ThrowIfNull([NotNull] object? value, [CallerArgumentExpression(nameof(value))] string? paramName = null)
+            {
+                if (value is null)
+                {
+                    ThrowArgumentNullException(paramName);
+                }
+            }
+        }
+
+#endif
+
         [DoesNotReturn]
         public static void ThrowServiceNotAvailableException(ServiceType serviceType) =>
             throw new ServiceNotAvailableException(serviceType);
+
+        /// <summary>
+        /// HELO did not succeed, so nothing about the connection's feature set is known. Keeping the
+        /// connection would mean framing operations for features that were never negotiated.
+        /// </summary>
+        [DoesNotReturn]
+        public static void ThrowHelloFailedException(ResponseStatus status) =>
+            throw new ConnectException(
+                $"HELO failed with {status}, so no server features could be negotiated for this " +
+                "connection. Continuing would frame operations for features the server has not " +
+                "agreed to, including the collection ID prefix.");
 
         [DoesNotReturn]
         public static void ThrowArgumentException(string message, string paramName) =>
             throw new ArgumentException(message, paramName);
 
         [DoesNotReturn]
-        public static void ThrowArgumentNullException(string paramName) =>
+        public static void ThrowArgumentNullException(string? paramName) =>
             throw new ArgumentNullException(paramName);
 
         [DoesNotReturn]
@@ -75,6 +102,42 @@ namespace Couchbase.Utils
         public static void ThrowNodeUnavailableException(string message) =>
             throw new NodeNotAvailableException(message);
 
+        /// <summary>
+        /// GET_CID came back successful but carried no usable collection ID.
+        /// </summary>
+        [DoesNotReturn]
+        public static void ThrowCollectionIdNotResolvedException(string scopeName, string collectionName) =>
+            throw new CouchbaseException(
+                $"The server returned a successful GET_CID for '{scopeName}.{collectionName}' with no " +
+                "usable collection ID in the body, so there is nothing to frame operations with.");
+
+        /// <summary>
+        /// The document key plus its leb128 collection ID prefix exceeds the 250 byte key field.
+        /// </summary>
+        [DoesNotReturn]
+        public static void ThrowKeyTooLongForCollectionIdException(int length) =>
+            throw new InvalidArgumentException(
+                $"The key is too long: {length} bytes including the collection ID prefix, and the " +
+                $"maximum is {OperationHeader.MaxKeyLength}. On a connection that has negotiated " +
+                "collections the prefix shares the key field with the document ID, so the document " +
+                "ID has to be shorter than the maximum by the size of the prefix.");
+
+        /// <summary>
+        /// The connection negotiated collections, so the server will read a leb128 collection ID at
+        /// offset 0 of the key, but the operation has no collection ID to write. Sending it would
+        /// make the server treat the first byte of the document key as the collection.
+        /// </summary>
+        /// <remarks>
+        /// This is an SDK bug rather than a user error: an operation reached the wire without going
+        /// through collection ID resolution. See NCBC-4285 and NCBC-4287.
+        /// </remarks>
+        [DoesNotReturn]
+        public static void ThrowMissingCollectionIdException(OpCode opCode) =>
+            throw new CouchbaseException(
+                $"The {opCode} operation has no collection ID, but the connection has negotiated " +
+                "collections and the server will read one from the start of the key. The operation " +
+                "was dispatched without resolving a collection ID.");
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static T EnsureNotNullForDataStructures<T>(this T? value)
             where T : notnull
@@ -88,14 +151,14 @@ namespace Couchbase.Utils
         }
 
         [DoesNotReturn]
-        public static void ThrowTimeoutException(IOperation operation, Exception innerException, Core.Logging.TypedRedactor redactor, IErrorContext? context = null)
+        public static void ThrowTimeoutException(IOperation operation, Exception innerException, Core.Logging.Redactor redactor, IErrorContext? context = null)
         {
             throw CreateTimeoutException(operation, innerException, redactor, context);
         }
 
-        public static Exception CreateTimeoutException(IOperation operation, Exception innerException, Core.Logging.TypedRedactor redactor, IErrorContext? context = null)
+        public static Exception CreateTimeoutException(IOperation operation, Exception innerException, Core.Logging.Redactor redactor, IErrorContext? context = null)
         {
-            var message = $"The {operation.OpCode} operation {operation.Opaque}/{redactor.UserData(operation.Key)} timed out after {operation.Elapsed}. " +
+            var message = $"The {operation.OpCode} operation {operation.Opaque}/{redactor.OperationKey(operation)} timed out after {operation.Elapsed}. " +
                           $"It was retried {operation.Attempts} times using {operation.RetryStrategy.GetType()}. The KvTimeout is {operation.Timeout}.";
 
             if (operation.IsSent && !operation.IsReadOnly)

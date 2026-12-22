@@ -2,6 +2,7 @@ using System.Threading.Tasks;
 using Couchbase.IntegrationTests.Fixtures;
 using Couchbase.IntegrationTests.Utils;
 using Couchbase.KeyValue;
+using Couchbase.Test.Common.Fixtures;
 using Xunit;
 
 namespace Couchbase.IntegrationTests
@@ -22,14 +23,14 @@ namespace Couchbase.IntegrationTests
         [InlineData(DurabilityLevel.PersistToMajority)]
         public async Task Upsert_with_durability(DurabilityLevel durabilityLevel)
         {
-            var collection = await _fixture.GetDefaultCollectionAsync().ConfigureAwait(false);
+            var collection = await _fixture.GetDefaultCollectionAsync();
 
             // Upsert will throw exception if durability is not met
             await collection.UpsertAsync(
                 "id",
                 new {name = "mike"},
                 options => options.Durability(durabilityLevel)
-            ).ConfigureAwait(false);
+            );
         }
     }
 }

@@ -2,11 +2,12 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using BenchmarkDotNet.Attributes;
-using BenchmarkDotNet.Engines;
+using Couchbase.Core.Diagnostics.Metrics;
 using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Connections.Channels;
 using Couchbase.Core.IO.Connections.DataFlow;
 using Couchbase.Core.IO.Operations;
+using Couchbase.Core.Logging;
 using Couchbase.LoadTests.Helpers;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -22,7 +23,7 @@ namespace Couchbase.LoadTests.Core.IO.Connections
         public async Task DataFlowSetup()
         {
             var connectionInitializer = new MockConnectionInitializer();
-            var redactor = new MockRedactor();
+            var redactor = new Redactor(RedactionLevel.None);
             var connectionFactory = new MockConnectionFactory();
 
             _dataFlowPool = new DataFlowConnectionPool(connectionInitializer, connectionFactory,
@@ -41,13 +42,13 @@ namespace Couchbase.LoadTests.Core.IO.Connections
         public async Task ChannelsSetup()
         {
             var connectionInitializer = new MockConnectionInitializer();
-            var redactor = new MockRedactor();
+            var redactor = new Redactor(RedactionLevel.None);
             var connectionFactory = new MockConnectionFactory();
 
             _channelPool = new ChannelConnectionPool(connectionInitializer, connectionFactory,
                 new DefaultConnectionPoolScaleController(redactor,
                     NullLogger<DefaultConnectionPoolScaleController>.Instance),
-                redactor, NullLogger<ChannelConnectionPool>.Instance, 1024)
+                redactor, NullLogger<ChannelConnectionPool>.Instance, TimeProvider.System, 1024)
             {
                 MinimumSize = 2,
                 MaximumSize = 2
@@ -75,9 +76,9 @@ namespace Couchbase.LoadTests.Core.IO.Connections
             {
                 using var operation = new Get<string>();
 
-                await _dataFlowPool.SendAsync(operation).ConfigureAwait(false);
+                await _dataFlowPool.SendAsync(operation);
 
-                await operation.Completed.ConfigureAwait(false);
+                await operation.Completed;
             }));
 
             await Task.WhenAll(ops);
@@ -90,9 +91,9 @@ namespace Couchbase.LoadTests.Core.IO.Connections
             {
                 using var operation = new Get<string>();
 
-                await _channelPool.SendAsync(operation).ConfigureAwait(false);
+                await _channelPool.SendAsync(operation);
 
-                await operation.Completed.ConfigureAwait(false);
+                await operation.Completed;
             }));
 
             await Task.WhenAll(ops);

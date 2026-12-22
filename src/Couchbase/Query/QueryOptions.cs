@@ -17,6 +17,7 @@ using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.IO.Serializers.SystemTextJson;
 using Couchbase.Core.Retry;
 using Couchbase.Core.Utils;
+using Couchbase.Query.Conversational;
 using Couchbase.Utils;
 using ByteConverter = Couchbase.Core.IO.Converters.ByteConverter;
 
@@ -56,20 +57,29 @@ namespace Couchbase.Query
         private string? _statement;
         private TimeSpan? _timeOut;
         private bool _flexIndex;
-        private volatile bool _isUsed;
+
+        // 0 until the first call to CloneIfUsedAlready, then 1. An int rather than a bool so the
+        // check-and-set can be done atomically via Interlocked.
+        private int _isUsed;
         private bool _preserveExpiry;
         private bool? _useReplica;
         private bool _streamResults;
 
+        // NOTE: any state added to this class must also be copied in CloneIfUsedAlready below - the
+        // fields above and the properties further down alike - or its value is silently lost
+        // whenever a QueryOptions is reused (most commonly on a retry). The one exception is
+        // _isUsed, which the clone deliberately starts at 0 so that its own first use is free.
         internal QueryOptions CloneIfUsedAlready()
         {
-            var cloneNow = _isUsed;
-            _isUsed = true;
-
-            if (cloneNow)
+            // Exchange rather than a read followed by a write: two threads sharing one QueryOptions
+            // must not both be handed the original to mutate. That is as far as the guarantee goes.
+            // The copy below is not a snapshot: whoever was handed the original may already be
+            // mutating it, so a caller sharing one QueryOptions across concurrent queries still
+            // gets best-effort values. Reuse across sequential queries, which is what retries do,
+            // is exact.
+            if (Interlocked.Exchange(ref _isUsed, 1) == 1)
             {
                 var queryOptions = new QueryOptions()
-                    .Statement(_statement!)
                     .AdHoc(IsAdHoc)
                     .AutoExecute(_autoExecute)
                     .CancellationToken(Token)
@@ -139,15 +149,33 @@ namespace Couchbase.Query
                 }
 
                 queryOptions._scanConsistency = _scanConsistency;
+                // Assigned directly rather than through Statement(), which rejects null: QueryClient
+                // clones before it sets the statement, so a clone taken on that path has none yet.
+                // It would also null the prepared plan copied on the next line.
+                queryOptions._statement = _statement;
+                queryOptions._preparedPayload = _preparedPayload;
+                queryOptions._streamResults = _streamResults;
                 queryOptions.Serializer = Serializer;
                 queryOptions.RequestSpanValue = RequestSpanValue;
+                queryOptions.RetryStrategyValue = RetryStrategyValue;
                 queryOptions.BucketName = BucketName;
                 queryOptions.ScopeName = ScopeName;
                 queryOptions.QueryContext = QueryContext;
+                // Pins a transaction's statements to the node that began the work; unlike the rest
+                // of this state, nothing downstream re-derives it.
+                queryOptions.LastDispatchedNode = LastDispatchedNode;
+                queryOptions.Conversational = Conversational;
                 return queryOptions;
             }
 
             return this;
+        }
+
+        // The conversational options keep a QueryOptions as a template that is never sent.
+        internal QueryOptions Clone()
+        {
+            Interlocked.Exchange(ref _isUsed, 1);
+            return CloneIfUsedAlready();
         }
 
         /// <summary>
@@ -272,6 +300,12 @@ namespace Couchbase.Query
             return System.Text.Encoding.UTF8.GetString(stream.ToArray());
         }
 
+        // Query reads model credentials from these raw parameters, so error contexts leave them out.
+        private IEnumerable<KeyValuePair<string, object>> RawParametersWithoutModelCredentials =>
+            _rawParameters.Where(static p =>
+                !string.Equals(p.Key, "natural_cred", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(p.Key, "natural_config", StringComparison.OrdinalIgnoreCase));
+
         private void WriteAllParametersAsSystemTextJson(Utf8JsonWriter writer, SystemTextJsonSerializer serializer)
         {
             writer.WriteStartObject();
@@ -280,22 +314,22 @@ namespace Couchbase.Query
             foreach (var parameter in _parameters)
             {
                 writer.WritePropertyName(parameter.Key);
-                serializer.Serialize(writer, parameter.Value);
+                WriteParameterAsSystemTextJson(writer, serializer, parameter.Value);
             }
             writer.WriteEndObject();
 
             writer.WriteStartObject("Raw");
-            foreach (var parameter in _rawParameters)
+            foreach (var parameter in RawParametersWithoutModelCredentials)
             {
                 writer.WritePropertyName(parameter.Key);
-                serializer.Serialize(writer, parameter.Value);
+                WriteParameterAsSystemTextJson(writer, serializer, parameter.Value);
             }
             writer.WriteEndObject();
 
             writer.WriteStartArray("Positional");
             foreach (var parameter in _arguments)
             {
-                serializer.Serialize(writer, parameter);
+                WriteParameterAsSystemTextJson(writer, serializer, parameter);
             }
             writer.WriteEndArray();
 
@@ -310,26 +344,59 @@ namespace Couchbase.Query
             foreach (var parameter in _parameters)
             {
                 writer.WritePropertyName(parameter.Key);
-                writer.WriteRawValue(serializer.Serialize(parameter.Value));
+                WriteParameterAsGenericJson(writer, serializer, parameter.Value);
             }
             writer.WriteEndObject();
 
             writer.WriteStartObject("Raw");
-            foreach (var parameter in _rawParameters)
+            foreach (var parameter in RawParametersWithoutModelCredentials)
             {
                 writer.WritePropertyName(parameter.Key);
-                writer.WriteRawValue(serializer.Serialize(parameter.Value));
+                WriteParameterAsGenericJson(writer, serializer, parameter.Value);
             }
             writer.WriteEndObject();
 
             writer.WriteStartArray("Positional");
             foreach (var parameter in _arguments)
             {
-                writer.WriteRawValue(serializer.Serialize(parameter));
+                WriteParameterAsGenericJson(writer, serializer, parameter);
             }
             writer.WriteEndArray();
 
             writer.WriteEndObject();
+        }
+
+        private static void WriteParameterAsSystemTextJson(Utf8JsonWriter writer, SystemTextJsonSerializer serializer, object? value)
+        {
+            if (value is TypeSerializerWrapper wrappedValue)
+            {
+                // Some parameters (for example txdata in transactions) are pinned to a specific serializer.
+                if (wrappedValue.Serializer is SystemTextJsonSerializer wrappedSerializer)
+                {
+                    wrappedSerializer.Serialize(writer, wrappedValue.Value);
+                }
+                else
+                {
+                    writer.WriteRawValue(wrappedValue.Serializer.Serialize(wrappedValue.Value));
+                }
+            }
+            else
+            {
+                serializer.Serialize(writer, value);
+            }
+        }
+
+        private static void WriteParameterAsGenericJson(Utf8JsonWriter writer, ITypeSerializer serializer, object? value)
+        {
+            if (value is TypeSerializerWrapper wrappedValue)
+            {
+                // Respect the explicit serializer override for this parameter.
+                writer.WriteRawValue(wrappedValue.Serializer.Serialize(wrappedValue.Value));
+            }
+            else
+            {
+                writer.WriteRawValue(serializer.Serialize(value));
+            }
         }
 
         /// <summary>
@@ -345,6 +412,13 @@ namespace Couchbase.Query
         ///     <c>true</c> if this instance is ad-hoc; otherwise, <c>false</c>.
         /// </value>
         public bool IsAdHoc { get; private set; } = true;
+
+        /// <summary>
+        /// True when positional or named parameters are set. RFC 67 uses this to decide whether
+        /// the statement may go on a tracing span: with parameters, sensitive values are most
+        /// likely in the parameters and not in the statement text.
+        /// </summary>
+        internal bool HasParameters => _arguments.Count > 0 || _parameters.Count > 0;
 
         /// <summary>
         ///     Gets the context identifier for the N1QL query request/response. Useful for debugging.
@@ -724,6 +798,14 @@ namespace Couchbase.Query
             return this;
         }
 
+        internal QueryOptions RawWithSerializer(string name, object value, ITypeSerializer serializer)
+        {
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Parameter name cannot be null or empty.");
+
+            _rawParameters.Add(name, WrapWithSerializer(serializer, value));
+            return this;
+        }
+
         /// <summary>
         ///     Sets maximum buffered channel size between the indexer client
         ///     and the query service for index scans.
@@ -831,6 +913,13 @@ namespace Couchbase.Query
         /// <returns></returns>
         internal string? QueryContext { get; set; }
 
+        internal ConversationalRequest? Conversational { get; set; }
+
+        // A one-shot conversational query does not change chat state, a chat operation may.
+        internal bool IsIdempotent => Conversational is null
+            ? IsReadOnly
+            : Conversational.Operation == ConversationalOperation.Query;
+
         internal QueryOptions QueryPlan(QueryPlan queryPlan)
         {
             _preparedPayload = queryPlan;
@@ -855,6 +944,7 @@ namespace Couchbase.Query
                     "Only ScanConsistency.AtPlus is supported for this query request.");
             }
 
+            var model = Conversational?.Model;
             var dto = new QueryOptionsDto
             {
                 AutoExecute = _autoExecute,
@@ -862,6 +952,12 @@ namespace Couchbase.Query
                 FlexIndex = _flexIndex,
                 IncludeMetrics = _includeMetrics,
                 MaxServerParallelism = _maxServerParallelism?.ToString(),
+                NaturalChatId = Conversational?.ChatId,
+                NaturalConfig = model?.Config,
+                NaturalCred = model?.Cred,
+                NaturalModel = model?.Model,
+                NaturalOrgId = model?.OrgId,
+                NaturalVendor = model?.Vendor,
                 PipelineBatch = _pipelineBatch,
                 PipelineCapacity = _pipelineCapacity,
                 PreserveExpiry = _preserveExpiry,
@@ -897,7 +993,7 @@ namespace Couchbase.Query
 
             if (_arguments is {Count: > 0})
             {
-                dto.Arguments = _arguments.Select(p => new TypeSerializerWrapper(serializer, p)).ToList();
+                dto.Arguments = _arguments.Select(p => WrapWithSerializer(serializer, p)).ToList();
             }
 
             if (_parameters is {Count: > 0})
@@ -908,7 +1004,7 @@ namespace Couchbase.Query
                 {
                     dto.AdditionalProperties.Add(
                         parameter.Key.Contains("$") ? parameter.Key : "$" + parameter.Key,
-                        new TypeSerializerWrapper(serializer, parameter.Value));
+                        WrapWithSerializer(serializer, parameter.Value));
                 }
             }
 
@@ -918,11 +1014,21 @@ namespace Couchbase.Query
 
                 foreach (var parameter in _rawParameters)
                 {
-                    dto.AdditionalProperties.Add(parameter.Key, new TypeSerializerWrapper(serializer, parameter.Value));
+                    dto.AdditionalProperties.Add(parameter.Key, WrapWithSerializer(serializer, parameter.Value));
                 }
             }
 
             return dto;
+        }
+
+        private static TypeSerializerWrapper WrapWithSerializer(ITypeSerializer serializer, object? value)
+        {
+            if (value is TypeSerializerWrapper wrappedValue)
+            {
+                return wrappedValue;
+            }
+
+            return new TypeSerializerWrapper(serializer, value);
         }
 
         /// <summary>
@@ -1085,7 +1191,7 @@ namespace Couchbase.Query
             statement = _statement;
             timeOut = _timeOut;
             flexIndex = _flexIndex;
-            isUsed = _isUsed;
+            isUsed = Volatile.Read(ref _isUsed) == 1;
             preserveExpiry = _preserveExpiry;
             bucketName = BucketName;
             scopeName = ScopeName;
@@ -1204,7 +1310,11 @@ namespace Couchbase.Query
             string? CurrentContextId,
             ITypeSerializer? Serializer,
             string? QueryContext,
-            bool? UseReplica);
+            bool? UseReplica)
+        {
+            /// <inheritdoc cref="QueryOptions.HasParameters"/>
+            internal bool HasParameters => Arguments.Count > 0 || Parameters.Count > 0;
+        }
 
         private static QueryScanConsistency ConvertScanConsistency(QueryScanConsistencyInternal? scanConsistency)
         {

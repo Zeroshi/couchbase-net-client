@@ -23,7 +23,7 @@ namespace Couchbase.Core.IO.Connections.DataFlow
     internal sealed class DataFlowConnectionPool : ConnectionPoolBase
     {
         private readonly IConnectionPoolScaleController _scaleController;
-        private readonly IRedactor _redactor;
+        private readonly Redactor _redactor;
         private readonly ILogger<DataFlowConnectionPool> _logger;
         private readonly uint _kvSendQueueCapacity;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -47,6 +47,13 @@ namespace Couchbase.Core.IO.Connections.DataFlow
         /// <inheritdoc />
         public sealed override int PendingSends => _sendQueue.Count;
 
+        /// <inheritdoc />
+        /// <remarks>
+        /// Once the pool is disposed, for example because the config no longer lists the node, a connect that then
+        /// fails was abandoned, and is not logged (RFC 0087).
+        /// </remarks>
+        protected override bool IsDisposed => _cts.IsCancellationRequested;
+
         /// <summary>
         /// Creates a new DataFlowConnectionPool.
         /// </summary>
@@ -56,9 +63,11 @@ namespace Couchbase.Core.IO.Connections.DataFlow
         /// <param name="redactor">Log redactor.</param>
         /// <param name="logger">Logger.</param>
         /// <param name="kvSendQueueCapacity"></param>
+        /// <param name="bucketName">The bucket that each new connection selects, or null for none.</param>
         public DataFlowConnectionPool(IConnectionInitializer connectionInitializer, IConnectionFactory connectionFactory,
-            IConnectionPoolScaleController scaleController, IRedactor redactor, ILogger<DataFlowConnectionPool> logger, uint kvSendQueueCapacity)
-            : base(connectionInitializer, connectionFactory, logger)
+            IConnectionPoolScaleController scaleController, Redactor redactor, ILogger<DataFlowConnectionPool> logger,
+            uint kvSendQueueCapacity, string? bucketName = null)
+            : base(connectionInitializer, connectionFactory, logger, bucketName)
         {
             _scaleController = scaleController ?? throw new ArgumentNullException(nameof(scaleController));
             _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
@@ -77,6 +86,10 @@ namespace Couchbase.Core.IO.Connections.DataFlow
         }
 
         /// <inheritdoc />
+        /// <remarks>
+        /// When the first round ends with no connection, the scale controller starts before the error is thrown,
+        /// so a caller that keeps the pool gets its retries.
+        /// </remarks>
         public override async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             if (_initialized)
@@ -84,12 +97,33 @@ namespace Couchbase.Core.IO.Connections.DataFlow
                 return;
             }
 
-            await AddConnectionsAsync(MinimumSize, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await AddConnectionsAsync(MinimumSize, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception) when (Size == 0 && !cancellationToken.IsCancellationRequested)
+            {
+                _scaleController.Start(this);
+                _initialized = true;
+                throw;
+            }
+            catch (Exception ex) when (Size > 0 && !cancellationToken.IsCancellationRequested)
+            {
+                // One working connection is enough to keep the node; the scale controller backfills
+                // the rest. A lossy path can drop one connection's handshake while its sibling
+                // succeeds, and discarding the node then throws away a usable connection.
+                _logger.LogWarning(ex,
+                    "Connection pool for {endpoint} started with {size} of {minimumSize} connections; continuing with a partial pool.",
+                    _redactor.SystemData(EndPoint), Size, MinimumSize);
+            }
+
+            // An empty pool is tolerated here: SendAsync recovers via CleanupDeadConnectionsAsync.
+            // ChannelConnectionPool has no such path and rejects it.
 
             _scaleController.Start(this);
 
             _logger.LogDebug("Connection pool for {endpoint} initialized with {size} connections.",
-                _redactor.SystemData(EndPoint), MinimumSize);
+                _redactor.SystemData(EndPoint), Size);
 
             _initialized = true;
         }
@@ -199,11 +233,11 @@ namespace Couchbase.Core.IO.Connections.DataFlow
                     foreach (var p in toShrink.OrderByDescending(p => p.index))
                     {
                         _connections.RemoveAt(p.index);
+                        p.connection.Connection.SetEnding(KvConnectionEnding.PoolShrunk);
 
-#pragma warning disable 4014
-                        // Don't wait for close, let it happen in the background
-                        p.connection.Connection.CloseAsync(TimeSpan.FromMinutes(1));
-#pragma warning restore 4014
+                        // Don't wait for close, let it happen in the background. AsTask()
+                        // because abandoning a ValueTask is not safe, but abandoning a Task is.
+                        _ = p.connection.Connection.CloseAsync(TimeSpan.FromMinutes(1)).AsTask();
                     }
                 }
             }
@@ -231,6 +265,8 @@ namespace Couchbase.Core.IO.Connections.DataFlow
         /// <inheritdoc />
         public override void Dispose()
         {
+            UntrackConnectionPool();
+
             _logger.LogDebug("Disposing pool for {endpoint}.", EndPoint);
             if (_cts.IsCancellationRequested)
             {
@@ -251,7 +287,7 @@ namespace Couchbase.Core.IO.Connections.DataFlow
                 // Dispose of the connections
                 foreach (var connection in _connections)
                 {
-                    connection.Connection.Dispose();
+                    CloseForDispose(connection.Connection);
                 }
 
                 _connections.Clear();
@@ -289,14 +325,18 @@ namespace Couchbase.Core.IO.Connections.DataFlow
                 return;
             }
 
+            var round = NextConnectRound();
+
             async Task StartConnection()
             {
                 // Create and initialize a new connection
-                var connection = await CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
+                var connection = await CreateConnectionAsync(round, cancellationToken).ConfigureAwait(false);
 
                 if (connection.IsDead)
                 {
+                    // Already connected, so it owns a socket even though it is unusable.
                     _logger.LogDebug("Connection for {endpoint} could not be started.", EndPoint);
+                    connection.Dispose();
                     return;
                 }
                 _logger.LogDebug("Connection for {endpoint} has been started.", EndPoint);
@@ -424,7 +464,7 @@ namespace Couchbase.Core.IO.Connections.DataFlow
 
                 if (deadCount > 0)
                 {
-                    _logger.LogInformation("Connection pool for {endpoint} has {size} dead connections, removing.",
+                    _logger.LogDebug("Connection pool for {endpoint} has {size} dead connections, removing.",
                         _redactor.SystemData(EndPoint), deadCount);
                 }
 
@@ -436,7 +476,7 @@ namespace Couchbase.Core.IO.Connections.DataFlow
                     {
                         await AddConnectionsAsync(needToRestart, _cts.Token).ConfigureAwait(false);
 
-                        _logger.LogInformation("Restarted {size} connections for {endpoint}.",
+                        _logger.LogDebug("Restarted {size} connections for {endpoint}.",
                             needToRestart, _redactor.SystemData(EndPoint));
                     }
                     catch (Exception ex)

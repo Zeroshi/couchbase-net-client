@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Couchbase.Analytics;
 using Couchbase.Diagnostics;
 using Couchbase.Client.Transactions;
+using Couchbase.Core.IO.Authentication.Authenticators;
 using Couchbase.Management.Analytics;
 using Couchbase.Management.Buckets;
 using Couchbase.Management.Eventing;
@@ -13,6 +14,7 @@ using Couchbase.Management.Query;
 using Couchbase.Management.Search;
 using Couchbase.Management.Users;
 using Couchbase.Query;
+using Couchbase.Query.Conversational;
 using Couchbase.Search;
 
 namespace Couchbase.UnitTests.Core.Diagnostics.Tracing.Fakes
@@ -91,8 +93,14 @@ namespace Couchbase.UnitTests.Core.Diagnostics.Tracing.Fakes
         public IUserManager Users { get; }
         public IEventingFunctionManager EventingFunctions { get; }
         public Client.Transactions.Transactions Transactions => throw new NotImplementedException();
+        public IConversationalQuery ConversationalQuery => throw new NotImplementedException();
 
         public Task<ISearchResult> SearchAsync(string searchIndexName, SearchRequest searchRequest, SearchOptions? options)
+        {
+            throw new NotImplementedException();
+        }
+
+        public void Authenticator(IAuthenticator authenticator)
         {
             throw new NotImplementedException();
         }

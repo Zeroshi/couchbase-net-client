@@ -334,13 +334,13 @@ namespace Couchbase.UnitTests.Utils
         private ClusterNode MakeFakeClusterNode(string hostname)
         {
             return new ClusterNode(
-                new ClusterContext(null, new ClusterOptions()),
+                new ClusterContext(null, new ClusterOptions().WithPasswordAuthentication("username", "password")),
                 new Mock<IConnectionPoolFactory>().Object,
                 new Mock<ILogger<ClusterNode>>().Object,
                 new DefaultObjectPool<OperationBuilder>(new OperationBuilderPoolPolicy()),
                 new Mock<ICircuitBreaker>().Object,
                 new Mock<ISaslMechanismFactory>().Object,
-                new TypedRedactor(RedactionLevel.None),
+                new Redactor(RedactionLevel.None),
                 new HostEndpointWithPort(hostname, 11210),
                 new NodeAdapter
                 {
@@ -348,7 +348,8 @@ namespace Couchbase.UnitTests.Utils
                     Views = 8091
                 },
                 NoopRequestTracer.Instance,
-                new Mock<IOperationConfigurator>().Object);
+                new Mock<IOperationConfigurator>().Object,
+                new Mock<ILogger<KvConnectionInitializer>>().Object);
         }
 
         #endregion

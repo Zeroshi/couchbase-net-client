@@ -4,14 +4,20 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.Exceptions;
+using Couchbase.Core.Exceptions.KeyValue;
+using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Operations;
 using Couchbase.Core.IO.Transcoders;
+using Couchbase.Core.Logging;
 using Couchbase.Core.Retry;
 using Couchbase.KeyValue;
 using Couchbase.KeyValue.RangeScan;
+using Couchbase.KeyValue.ZoneAware;
 using Couchbase.Management.Query;
 using Couchbase.Protostellar.KV.V1;
 using Couchbase.Stellar.Core;
@@ -22,6 +28,8 @@ using Couchbase.Utils;
 using Google.Protobuf;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ExistsRequest = Couchbase.Protostellar.KV.V1.ExistsRequest;
 using GetAndLockRequest = Couchbase.Protostellar.KV.V1.GetAndLockRequest;
 using GetAndTouchRequest = Couchbase.Protostellar.KV.V1.GetAndTouchRequest;
@@ -49,6 +57,8 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
     private readonly string _scopeName;
     private readonly string _bucketName;
     private readonly IRetryOrchestrator _retryHandler;
+    private readonly ILogger<StellarCollection> _logger;
+    private readonly IRedactor _redactor;
 
     private const string DefaultCollectionName = "_default";
 
@@ -58,11 +68,13 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         IsDefaultCollection = Name == DefaultCollectionName;
         _stellarScope = stellarScope;
         _stellarCluster = stellarCluster;
-        _kvClient = new KvService.KvServiceClient(_stellarCluster.GrpcChannel);
+        _kvClient = new KvService.KvServiceClient(_stellarCluster.CallInvoker);
         _bucketName = _stellarScope.Bucket.Name;
         _scopeName = _stellarScope.Name;
         _stellarCollectionQueryIndexes = new StellarCollectionQueryIndexManager(stellarCluster.QueryIndexes, _bucketName, _scopeName, Name);
         _retryHandler = stellarCluster.RetryHandler;
+        _logger = new Logger<StellarCollection>(stellarCluster.ClusterOptions.Logging ?? NullLoggerFactory.Instance);
+        _redactor = new Redactor(stellarCluster.ClusterOptions);
     }
 
     public uint? Cid =>
@@ -88,22 +100,25 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.GetMetaExists, opts.RequestSpan);
         var request = KeyedRequest<ExistsRequest>(id);
 
-        async Task<ExistsResponse> GrpcCall()
-        {
-            return await _kvClient.ExistsAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
-        }
         var stellarRequest = new StellarRequest
         {
             Idempotent = true,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.GetMetaExists, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
         return new ExistsResult(Exists: response.Result, Cas: response.Cas);
+
+        async Task<ExistsResponse> GrpcCall()
+        {
+            return await _kvClient.ExistsAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
+        }
     }
 
     public IEnumerable<Task<IGetReplicaResult>> GetAllReplicasAsync(string id, GetAllReplicasOptions? options = null)
     {
-        //Does not retry (NCBC-3626)
+        // No retry, by design (NCBC-3626, Won't Fix): the caller retries.
         _stellarCluster.ThrowIfBootStrapFailed();
 
         var opts = options?.AsReadOnly() ?? GetAllReplicasOptions.DefaultReadOnly;
@@ -111,7 +126,8 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var request = KeyedRequest<GetAllReplicasRequest>(id);
         var transcoder = opts.Transcoder ?? _stellarCluster.TypeTranscoder;
 
-        var response = _kvClient.GetAllReplicas(request, _stellarCluster.GrpcCallOptions(opts.Token));
+        var response = _kvClient.GetAllReplicas(request,
+            _stellarCluster.GrpcCallOptions(opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout, opts.Token));
 
         IEnumerable<Task<IGetReplicaResult>> results = response.ResponseStream
             .ReadAllAsync()
@@ -120,6 +136,136 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
             .ToBlockingEnumerable();
 
         return results;
+    }
+
+    public IAsyncEnumerable<IGetReplicaResult> GetAllReplicasStreamAsync(string id, GetAllReplicasOptions? options = null)
+    {
+        var opts = options?.AsReadOnly() ?? GetAllReplicasOptions.DefaultReadOnly;
+
+        // The gateway picks the nodes to read and the request cannot name a server group, so a
+        // read preference cannot be honoured. Reject it rather than read every group.
+        if (opts.ReadPreference != InternalReadPreference.NoPreference)
+        {
+            throw ThrowHelper.ThrowFeatureNotAvailableException(nameof(ReadPreference), "Protostellar");
+        }
+
+        // No retry, by design (NCBC-3626, Won't Fix): the caller retries.
+        _stellarCluster.ThrowIfBootStrapFailed();
+
+        return GetAllReplicasStreamCoreAsync(id, opts);
+    }
+
+    private async IAsyncEnumerable<IGetReplicaResult> GetAllReplicasStreamCoreAsync(string id, GetAllReplicasOptions.ReadOnly opts,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.GetAllReplicas, opts.RequestSpan);
+        var request = KeyedRequest<GetAllReplicasRequest>(id);
+        var transcoder = opts.Transcoder ?? _stellarCluster.TypeTranscoder;
+
+        // The per-call timeout, or the cluster's KV timeout if none is set.
+        var timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout;
+
+        // Either the options token or the token passed to the enumerator, such as by
+        // WithCancellation, cancels the call.
+        var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(opts.Token, cancellationToken);
+        try
+        {
+            var token = linkedSource.Token;
+
+            using var response = _kvClient.GetAllReplicas(request,
+                _stellarCluster.GrpcCallOptions(timeout, token));
+
+            // Only used to map an error to an SDK exception. The call is not retried (NCBC-3626).
+            var stellarRequest = new StellarRequest
+            {
+                Idempotent = true,
+                Token = token,
+                Timeout = timeout
+            };
+
+            // Enumerated by hand, so that a cancel can be given the caller's token: a catch cannot
+            // enclose a yield.
+            var results = ReadReplicaStreamAsync(response.ResponseStream, transcoder, id,
+                    e => _retryHandler is StellarRetryHandler handler
+                        ? handler.MapMidStreamException(e, stellarRequest)
+                        : e,
+                    token)
+                .GetAsyncEnumerator(token);
+            try
+            {
+                while (true)
+                {
+                    bool hasNext;
+                    try
+                    {
+                        hasNext = await results.MoveNextAsync().ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException e) when (e.NeedsCallerToken(opts.Token, cancellationToken))
+                    {
+                        throw e.WithCallerToken(opts.Token, cancellationToken);
+                    }
+
+                    if (!hasNext)
+                    {
+                        yield break;
+                    }
+
+                    yield return results.Current;
+                }
+            }
+            finally
+            {
+                await results.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            linkedSource.CancelAndDispose();
+        }
+    }
+
+    /// <summary>
+    /// Yields the results in the order the gateway streams them. The gateway sends every read that
+    /// succeeds and then, if any read failed, ends the stream with that read's error. A missing
+    /// document ends it with NOT_FOUND: like the classic stream, which leaves out a failed read,
+    /// that ends the stream rather than faulting it. Any other error is mapped and thrown.
+    /// </summary>
+    internal async IAsyncEnumerable<IGetReplicaResult> ReadReplicaStreamAsync(
+        IAsyncStreamReader<GetAllReplicasResponse> stream,
+        ITypeTranscoder transcoder,
+        string id,
+        Func<Exception, Exception> mapError,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        while (true)
+        {
+            bool hasNext;
+            try
+            {
+                hasNext = await stream.MoveNext(token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is RpcException || StellarRetryHandler.IsTransientTransportException(e))
+            {
+                token.ThrowIfCancellationRequested();
+
+                var mapped = mapError(e);
+                if (mapped is not DocumentNotFoundException)
+                {
+                    throw mapped;
+                }
+
+                _logger.LogDebug(mapped, "A read for GetAllReplicasStreamAsync of [{Id}] found no document, which ends the stream.",
+                    _redactor.UserData(id));
+                yield break;
+            }
+
+            if (!hasNext)
+            {
+                yield break;
+            }
+
+            yield return stream.Current.AsGetReplicaResult(transcoder);
+        }
     }
 
     public async Task<IGetResult> GetAndLockAsync(string id, TimeSpan expiry, GetAndLockOptions? options = null)
@@ -131,20 +277,27 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var transcoder = opts.Transcoder ?? _stellarCluster.TypeTranscoder;
 
         var request = KeyedRequest<GetAndLockRequest>(id);
-        request.LockTime = expiry.ToTtl();
-
-        async Task<GetAndLockResponse> GrpcCall()
+        request.LockTimeSecs = expiry.ToTtl();
+        if (_stellarCluster.IsCompressionEnabled)
         {
-            return await _kvClient.GetAndLockAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            request.Compression = CompressionEnabled.Optional;
         }
+
         var stellarRequest = new StellarRequest
         {
             Idempotent = true,
-            Token = opts.Token
+            ReadOnly = false, // acquires a lock
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
-
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.GetAndLock, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return response.AsGetResult(transcoder);
+        return response.AsGetResult(transcoder, _stellarCluster.IsCompressionEnabled ? _stellarCluster.OperationCompressor : null, childSpan);
+
+        async Task<GetAndLockResponse> GrpcCall()
+        {
+            return await _kvClient.GetAndLockAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
+        }
     }
 
     public async Task<IGetResult> GetAndTouchAsync(string id, TimeSpan expiry, GetAndTouchOptions? options = null)
@@ -158,23 +311,33 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
 
         var request = KeyedRequest<GetAndTouchRequest>(id);
         request.ExpiryTime = Timestamp.FromDateTime(expiry.FromNow());
+        if (_stellarCluster.IsCompressionEnabled)
+        {
+            request.Compression = CompressionEnabled.Optional;
+        }
 
         var stellarRequest = new StellarRequest
         {
             Idempotent = true,
-            Token = opts.Token
+            ReadOnly = false, // updates the document expiry
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.GetAndTouch, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return response.AsGetResult(transcoder);
+        return response.AsGetResult(transcoder, _stellarCluster.IsCompressionEnabled ? _stellarCluster.OperationCompressor : null, childSpan);
 
         async Task<GetAndTouchResponse> GrpcCall()
         {
-            return await _kvClient.GetAndTouchAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.GetAndTouchAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
     public Task<IGetReplicaResult> GetAnyReplicaAsync(string id, GetAnyReplicaOptions? options = null)=>
         throw ThrowHelper.ThrowFeatureNotAvailableException(nameof(GetAllReplicasAsync), "Protostellar");
+
+    public Task<IGetReplicaResult> GetReplicaAsync(string id, GetReplicaStrategy strategy, GetReplicaOptions? options = null) =>
+        throw ThrowHelper.ThrowFeatureNotAvailableException(nameof(GetReplicaAsync), "Protostellar");
 
     public async Task<IGetResult> GetAsync(string id, GetOptions? options = null)
     {
@@ -185,21 +348,33 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var transcoder = opts.Transcoder ?? _stellarCluster.TypeTranscoder;
 
         var request = KeyedRequest<GetRequest>(id);
+        if (_stellarCluster.IsCompressionEnabled)
+        {
+            request.Compression = CompressionEnabled.Optional;
+        }
         var stellarRequest = new StellarRequest
         {
             Idempotent = true,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Get, childSpan, _bucketName, _scopeName, Name);
         if (opts.ProjectList.Count > 0)
         {
             request.Project.Add(opts.ProjectList);
         }
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return response.AsGetResult(transcoder);
+
+        // When projections are requested but none of the paths exist, the Protostellar
+        // gateway returns the JSON literal 'null' (4 bytes) as the content body. This is
+        // passed straight through rather than substituted for an empty JSON object: unlike
+        // the classic (memcached) protocol, CNG's own null response is the expected,
+        // documented behavior for this edge case (see FIT's GetTest.getWithProjectionNoPathsExist).
+        return response.AsGetResult(transcoder, _stellarCluster.IsCompressionEnabled ? _stellarCluster.OperationCompressor : null, childSpan);
 
         async Task<GetResponse> GrpcCall()
         {
-            return await _kvClient.GetAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.GetAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -219,23 +394,28 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
                 preserveTtl: false,
                 expiry: opts.Expiry,
                 durabilityLevel: opts.DurabilityLevel,
-                transcoder: transcoder
+                transcoder: transcoder,
+                span: childSpan
             );
 
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? (opts.DurabilityLevel != Couchbase.KeyValue.DurabilityLevel.None
+                ? _stellarCluster.ClusterOptions.KvDurabilityTimeout
+                : _stellarCluster.ClusterOptions.KvTimeout)
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.AddInsert, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new MutationResult(response.Cas, Expiry: null)
+        return new MutationResult(response.Cas)
         {
             MutationToken = response.MutationToken
         };
 
         async Task<InsertResponse> GrpcCall()
         {
-            return await _kvClient.InsertAsync(request,  _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.InsertAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -244,6 +424,7 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         _stellarCluster.ThrowIfBootStrapFailed();
 
         var opts = options?.AsReadOnly() ?? LookupInOptions.DefaultReadOnly;
+        var transcoder = opts.Transcoder ?? _stellarCluster.TypeTranscoder;
         using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.LookupIn, opts.RequestSpan);
         var request = KeyedRequest<LookupInRequest>(id);
         foreach (var spec in specs)
@@ -259,14 +440,16 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var stellarRequest = new StellarRequest
         {
             Idempotent = true,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.LookupIn, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new LookupInResult(response, request, _stellarCluster.TypeTranscoder);
+        return new LookupInResult(response, request, transcoder);
 
         async Task<LookupInResponse> GrpcCall()
         {
-            return await _kvClient.LookupInAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.LookupInAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -282,7 +465,7 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
 
         var opts = options?.AsReadOnly() ?? MutateInOptions.DefaultReadOnly;
 
-        using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.LookupIn, opts.RequestSpan);
+        using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.MutateIn, opts.RequestSpan);
 
         var request = KeyedRequest<MutateInRequest>(id);
         if (opts.Cas > 0)
@@ -297,34 +480,43 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         request.StoreSemantic = opts.StoreSemantics.ToProto();
 
         var transcoder = opts.Transcoder ?? _stellarCluster.TypeTranscoder;
-        foreach (var spec in specs)
+        // RFC 77 keeps the classic request_encoding span for couchbase2.
+        using (childSpan.EncodingSpan())
         {
-            var newSpec = new MutateInRequest.Types.Spec
+            foreach (var spec in specs)
             {
-                Path = spec.Path,
-                Operation = spec.OpCode.ToProtoMutateInCode(),
-                Flags = spec.PathFlags.ToProtoMutateInFlags()
-            };
+                var newSpec = new MutateInRequest.Types.Spec
+                {
+                    Path = spec.Path,
+                    Operation = spec.OpCode.ToProtoMutateInCode(),
+                    Flags = spec.PathFlags.ToProtoMutateInFlags()
+                };
 
-            if (spec.Value is not null)
-            {
-                (newSpec.Content, _) = SerializeToByteString(spec.Value, transcoder, spec.OpCode, spec.RemoveBrackets);
+                if (spec.Value is not null)
+                {
+                    (newSpec.Content, _) = SerializeToByteString(spec.Value, transcoder, spec.OpCode, spec.RemoveBrackets);
+                }
+
+                request.Specs.Add(newSpec);
             }
-
-            request.Specs.Add(newSpec);
         }
 
         var stellarRequest = new StellarRequest
         {
             Idempotent = true,
-            Token = opts.Token
+            ReadOnly = false, // applies subdocument mutations
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? (opts.DurabilityLevel != Couchbase.KeyValue.DurabilityLevel.None
+                ? _stellarCluster.ClusterOptions.KvDurabilityTimeout
+                : _stellarCluster.ClusterOptions.KvTimeout)
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.MutateIn, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new MutateInResult(response, request, _stellarCluster.TypeTranscoder);
+        return new MutateInResult(response, request, transcoder);
 
         async Task<MutateInResponse> GrpcCall()
         {
-            return await _kvClient.MutateInAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.MutateInAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -343,14 +535,16 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.DeleteRemove, childSpan, _bucketName, _scopeName, Name);
         _ = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
         return;
 
         async Task<RemoveResponse> GrpcCall()
         {
-            return await _kvClient.RemoveAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.RemoveAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -369,7 +563,8 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
             preserveTtl: opts.PreserveTtl,
             expiry: opts.Expiry,
             durabilityLevel: opts.DurabilityLevel,
-            transcoder: transcoder);
+            transcoder: transcoder,
+            span: childSpan);
 
         if (opts.Cas > 0)
         {
@@ -379,18 +574,22 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? (opts.DurabilityLevel != Couchbase.KeyValue.DurabilityLevel.None
+                ? _stellarCluster.ClusterOptions.KvDurabilityTimeout
+                : _stellarCluster.ClusterOptions.KvTimeout)
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Replace, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
 
-        return new MutationResult(response.Cas, null)
+        return new MutationResult(response.Cas)
         {
             MutationToken = response.MutationToken
         };
 
         async Task<ReplaceResponse> GrpcCall()
         {
-            return await _kvClient.ReplaceAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.ReplaceAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -415,17 +614,19 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Touch, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new MutationResult(response.Cas, null)
+        return new MutationResult(response.Cas)
         {
             MutationToken = response.MutationToken ?? MutationToken.Empty
         };
 
         async Task<TouchResponse> GrpcCall()
         {
-            return await _kvClient.TouchAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
+            return await _kvClient.TouchAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
         }
     }
 
@@ -445,15 +646,17 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Unlock, childSpan, _bucketName, _scopeName, Name);
         _ = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
         return;
 
         async Task<UnlockResponse> GrpcCall()
         {
             return await _kvClient
-                .UnlockAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token))
+                .UnlockAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token))
                 .ConfigureAwait(false);
         }
     }
@@ -474,15 +677,20 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
             preserveTtl: opts.PreserveTtl,
             expiry: opts.Expiry,
             durabilityLevel: opts.DurabilityLevel,
-            transcoder: transcoder);
+            transcoder: transcoder,
+            span: childSpan);
 
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? (opts.DurabilityLevel != Couchbase.KeyValue.DurabilityLevel.None
+                ? _stellarCluster.ClusterOptions.KvDurabilityTimeout
+                : _stellarCluster.ClusterOptions.KvTimeout)
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.SetUpsert, childSpan, _bucketName, _scopeName, Name);
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new MutationResult(response.Cas, null)
+        return new MutationResult(response.Cas)
         {
             MutationToken = response.MutationToken
         };
@@ -490,7 +698,7 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         async Task<UpsertResponse> GrpcCall()
         {
             return await _kvClient
-                .UpsertAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token))
+                .UpsertAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token))
                 .ConfigureAwait(false);
         }
     }
@@ -501,6 +709,11 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
 
         var opts = options?.AsReadOnly() ?? AppendOptions.DefaultReadOnly;
         using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.Append, opts.RequestSpan);
+        if (value.Length >= MultiplexingConnection.MaxDocSize)
+        {
+            throw new ValueToolargeException("Encoded document exceeds the 20MB document size limit.");
+        }
+
         var request = new AppendRequest()
         {
             BucketName = _bucketName,
@@ -511,17 +724,19 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         };
         if (opts.Cas > 0) request.Cas = opts.Cas;
 
-        async Task<AppendResponse> GrpcCall()
-        {
-            return await _kvClient.AppendAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
-        }
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Append, childSpan, _bucketName, _scopeName, Name);
+        async Task<AppendResponse> GrpcCall()
+        {
+            return await _kvClient.AppendAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
+        }
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new MutationResult(response.Cas, Expiry: null)
+        return new MutationResult(response.Cas)
         {
             MutationToken = response.MutationToken
         };
@@ -533,6 +748,11 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
 
         var opts = options?.AsReadOnly() ?? PrependOptions.DefaultReadOnly;
         using var childSpan = TraceSpan(OuterRequestSpans.ServiceSpan.Kv.Append, opts.RequestSpan);
+        if (value.Length >= MultiplexingConnection.MaxDocSize)
+        {
+            throw new ValueToolargeException("Encoded document exceeds the 20MB document size limit.");
+        }
+
         var request = new PrependRequest()
         {
             BucketName = _bucketName,
@@ -543,17 +763,19 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         };
         if (opts.Cas > 0) request.Cas = opts.Cas;
 
-        async Task<PrependResponse> GrpcCall()
-        {
-            return await _kvClient.PrependAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
-        }
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? _stellarCluster.ClusterOptions.KvTimeout
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Prepend, childSpan, _bucketName, _scopeName, Name);
+        async Task<PrependResponse> GrpcCall()
+        {
+            return await _kvClient.PrependAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
+        }
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
-        return new MutationResult(response.Cas, Expiry: null)
+        return new MutationResult(response.Cas)
         {
             MutationToken = response.MutationToken
         };
@@ -577,15 +799,19 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         if (opts.DurabilityLevel.TryConvertToProto(out var protoDurability)) request.DurabilityLevel = protoDurability;
         if (opts.Initial.HasValue) request.Initial = (long)opts.Initial.Value;
 
-        async Task<IncrementResponse> GrpcCall()
-        {
-            return await _kvClient.IncrementAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
-        }
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? (opts.DurabilityLevel != Couchbase.KeyValue.DurabilityLevel.None
+                ? _stellarCluster.ClusterOptions.KvDurabilityTimeout
+                : _stellarCluster.ClusterOptions.KvTimeout)
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Increment, childSpan, _bucketName, _scopeName, Name);
+        async Task<IncrementResponse> GrpcCall()
+        {
+            return await _kvClient.IncrementAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
+        }
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
         return new CounterResult((ulong)response.Content, response.Cas, null, response.MutationToken);
     }
@@ -608,15 +834,19 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         if (opts.DurabilityLevel.TryConvertToProto(out var protoDurability)) request.DurabilityLevel = protoDurability;
         if (opts.Initial.HasValue) request.Initial = (long)opts.Initial.Value;
 
-        async Task<DecrementResponse> GrpcCall()
-        {
-            return await _kvClient.DecrementAsync(request, _stellarCluster.GrpcCallOptions(opts.Timeout, opts.Token)).ConfigureAwait(false);
-        }
         var stellarRequest = new StellarRequest
         {
             Idempotent = false,
-            Token = opts.Token
+            Token = opts.Token,
+            Timeout = opts.Timeout ?? (opts.DurabilityLevel != Couchbase.KeyValue.DurabilityLevel.None
+                ? _stellarCluster.ClusterOptions.KvDurabilityTimeout
+                : _stellarCluster.ClusterOptions.KvTimeout)
         };
+        stellarRequest.SetMetrics(OuterRequestSpans.ServiceSpan.Kv.Name, OuterRequestSpans.ServiceSpan.Kv.Decrement, childSpan, _bucketName, _scopeName, Name);
+        async Task<DecrementResponse> GrpcCall()
+        {
+            return await _kvClient.DecrementAsync(request, _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token)).ConfigureAwait(false);
+        }
         var response = await _retryHandler.RetryAsync(GrpcCall, stellarRequest).ConfigureAwait(false);
         return new CounterResult((ulong)response.Content, response.Cas, null, response.MutationToken);
     }
@@ -634,14 +864,14 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         transcoder.GetFormat(content).Write(buffer);
         var flagsUint = BinaryPrimitives.ReadUInt32BigEndian(buffer);
 
-        ReadOnlyMemory<byte> bytes = ms.GetBuffer().AsMemory(0, (int)ms.Length);
+        ReadOnlySpan<byte> bytes = ms.GetBuffer().AsSpan(0, (int)ms.Length);
 
         // strip brackets if asked
         if (removeBrackets)
             bytes = bytes.StripBrackets();
 
-        // return converted flags, and byte string from the MemoryStream
-        return (ByteString.CopyFrom(bytes.ToArray()), flagsUint);
+        // CopyFrom(ReadOnlySpan<byte>) avoids the intermediate array allocation
+        return (ByteString.CopyFrom(bytes), flagsUint);
     }
 
     private T KeyedRequest<T>(string key) where T : IKeySpec, new()
@@ -707,13 +937,50 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         bool preserveTtl,
         TimeSpan expiry,
         Couchbase.KeyValue.DurabilityLevel durabilityLevel,
-        ITypeTranscoder transcoder)
+        ITypeTranscoder transcoder,
+        IRequestSpan span)
         where TRequest : IKeySpec, IContentRequest, IExpiryRequest, new()
     {
         var request = KeyedRequest<TRequest>(key);
-        var (bytes, flags) = SerializeToByteString(content, transcoder, OpCode.Set);
-        request.ContentUncompressed = bytes;
-        request.ContentFlags = flags;
+
+        // RFC 77 keeps the classic request_encoding span for couchbase2.
+        using var encodingSpan = span.EncodingSpan();
+
+        // Inline serialization so we can work with the MemoryStream's live buffer
+        // directly, avoiding an intermediate copy. The ByteString is created from
+        // the buffer before the MemoryStream is disposed — exactly 1 copy.
+        using var ms = new MemoryStream();
+        var format = transcoder.GetFormat(content);
+        transcoder.Encode(ms, content, format, OpCode.Set);
+
+        if (ms.Length >= MultiplexingConnection.MaxDocSize)
+        {
+            throw new ValueToolargeException("Encoded document exceeds the 20MB document size limit.");
+        }
+
+        Span<byte> flagBuffer = stackalloc byte[4];
+        format.Write(flagBuffer);
+        request.ContentFlags = BinaryPrimitives.ReadUInt32BigEndian(flagBuffer);
+
+        ReadOnlyMemory<byte> bytes = ms.GetBuffer().AsMemory(0, (int)ms.Length);
+
+        if (_stellarCluster.IsCompressionEnabled)
+        {
+            using var compressed = _stellarCluster.OperationCompressor.Compress(bytes, encodingSpan);
+            if (compressed != null)
+            {
+                request.ContentCompressed = ByteString.CopyFrom(compressed.Memory.Span);
+            }
+            else
+            {
+                request.ContentUncompressed = ByteString.CopyFrom(bytes.Span);
+            }
+        }
+        else
+        {
+            request.ContentUncompressed = ByteString.CopyFrom(bytes.Span);
+        }
+
         HandleExpiry(request, expiry, preserveTtl);
 
         if (durabilityLevel.TryConvertToProto(out var protoDurability)) request.DurabilityLevel = protoDurability;
@@ -721,7 +988,21 @@ internal class StellarCollection : ICouchbaseCollection, IBinaryCollection
         return request;
     }
 
-    private IRequestSpan TraceSpan(string attr, IRequestSpan? parentSpan) =>
-        _stellarCluster.RequestTracer.RequestSpan(attr, parentSpan);
+    private IRequestSpan TraceSpan(string attr, IRequestSpan? parentSpan)
+    {
+        var span = _stellarCluster.RequestTracer.RequestSpan(attr, parentSpan);
+
+        if (span.CanWrite)
+        {
+            span.SetAttribute(OuterRequestSpans.Attributes.System.Key, OuterRequestSpans.Attributes.System.Value);
+            span.SetAttribute(OuterRequestSpans.Attributes.Service, OuterRequestSpans.ServiceSpan.Kv.Name);
+            span.SetAttribute(OuterRequestSpans.Attributes.Operation, attr);
+            span.SetAttribute(OuterRequestSpans.Attributes.BucketName, _bucketName);
+            span.SetAttribute(OuterRequestSpans.Attributes.ScopeName, _scopeName);
+            span.SetAttribute(OuterRequestSpans.Attributes.CollectionName, Name);
+        }
+
+        return span;
+    }
 }
 #endif

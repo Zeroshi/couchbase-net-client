@@ -13,6 +13,7 @@ using Xunit.Abstractions;
 using Couchbase.Test.Common.Utils;
 using Xunit.Sdk;
 using Couchbase.Test.Common;
+using Couchbase.Test.Common.Fixtures;
 
 namespace Couchbase.IntegrationTests.Management.Management
 {
@@ -50,8 +51,8 @@ namespace Couchbase.IntegrationTests.Management.Management
                 {
                     var collectionManager = bucket.Collections;
                     await collectionManager.CreateScopeAsync(ScopeName);
-                    await collectionManager.CreateCollectionAsync(new CollectionSpec(ScopeName, "source"));
-                    await collectionManager.CreateCollectionAsync(new CollectionSpec(ScopeName, "meta"));
+                    await collectionManager.CreateCollectionAsync(ScopeName, "source", new CreateCollectionSettings());
+                    await collectionManager.CreateCollectionAsync(ScopeName, "meta", new CreateCollectionSettings());
                 }
                 catch (ScopeExistsException)
                 {
@@ -166,26 +167,12 @@ namespace Couchbase.IntegrationTests.Management.Management
             await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
                 await _eventingFunctionManager.PauseFunctionAsync(randomFunctionName));
 
-            // EventingFunctionNotFoundException thrown instead of EventingFunctionNotFoundException against 7.0
-            // Shall be fixed in 7.1.0 - see MB-47840
-            try
-            {
-                await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
-                    await _eventingFunctionManager.DropFunctionAsync(randomFunctionName));
-                await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
-                    await _eventingFunctionManager.UndeployFunctionAsync(randomFunctionName));
-                await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
-                    await _eventingFunctionManager.ResumeFunctionAsync(randomFunctionName));
-            }
-            catch (AssertActualExpectedException)
-            {
-                await Assert.ThrowsAsync<EventingFunctionNotDeployedException>(async () =>
-                    await _eventingFunctionManager.DropFunctionAsync(randomFunctionName));
-                await Assert.ThrowsAsync<EventingFunctionNotDeployedException>(async () =>
-                    await _eventingFunctionManager.UndeployFunctionAsync(randomFunctionName));
-                await Assert.ThrowsAsync<EventingFunctionNotDeployedException>(async () =>
-                    await _eventingFunctionManager.ResumeFunctionAsync(randomFunctionName));
-            }
+            await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
+                await _eventingFunctionManager.DropFunctionAsync(randomFunctionName));
+            await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
+                await _eventingFunctionManager.UndeployFunctionAsync(randomFunctionName));
+            await Assert.ThrowsAsync<EventingFunctionNotFoundException>(async () =>
+                await _eventingFunctionManager.ResumeFunctionAsync(randomFunctionName));
         }
 
         [Fact]

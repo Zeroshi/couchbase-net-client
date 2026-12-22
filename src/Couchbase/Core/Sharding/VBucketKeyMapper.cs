@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -18,8 +19,9 @@ namespace Couchbase.Core.Sharding
     {
         private readonly short _mask = 1023;
         private readonly IVBucketFactory _vBucketFactory;
-        private readonly Dictionary<short, IVBucket> _vBuckets;
-        private readonly Dictionary<short, IVBucket> _vForwardBuckets;
+        // Indexed by vBucket id, as the ids of a map run from 0 to its length minus 1.
+        private readonly IVBucket[] _vBuckets;
+        private readonly IVBucket[] _vForwardBuckets;
         private readonly VBucketServerMap _vBucketServerMap;
         private readonly ICollection<HostEndpointWithPort> _endPoints;
         private readonly string _bucketName;
@@ -50,11 +52,14 @@ namespace Couchbase.Core.Sharding
             _vBucketServerMap = vBucketServerMap;
             _endPoints = _vBucketServerMap.EndPoints;
             _bucketName = config.Name;
-            _vBuckets = CreateVBucketMap();
-            _vForwardBuckets = CreateVBucketMapForwards();
+            _vBuckets = CreateVBuckets(_vBucketServerMap.VBucketMap);
+            // A config with no forward map has an empty one, which needs no array of its own.
+            _vForwardBuckets = _vBucketServerMap.VBucketMapForward is { Length: > 0 } forwardChains
+                ? CreateVBuckets(forwardChains)
+                : Array.Empty<IVBucket>();
 
             // Cache the mask for reuse as an optimization
-            _mask = VBucketMapper.GetMask(_vBuckets.Count);
+            _mask = VBucketMapper.GetMask(_vBuckets.Length);
         }
 
         /// <summary>
@@ -65,7 +70,20 @@ namespace Couchbase.Core.Sharding
         /// </value>
         /// <param name="index">The index.</param>
         /// <returns></returns>
-        public IVBucket this[short index] => _vBuckets[index];
+        /// <exception cref="KeyNotFoundException">The map has no vBucket at the index.</exception>
+        public IVBucket this[short index]
+        {
+            get
+            {
+                var vBuckets = _vBuckets;
+                if ((uint)index >= (uint)vBuckets.Length)
+                {
+                    ThrowVBucketNotFound(index);
+                }
+
+                return vBuckets[index];
+            }
+        }
 
         /// <summary>
         /// Maps a given Key to it's node in a Couchbase Cluster.
@@ -75,20 +93,6 @@ namespace Couchbase.Core.Sharding
         public IMappedNode MapKey(string key)
         {
             return _vBuckets[GetIndex(key)];
-        }
-
-        public IMappedNode MapKey(string key, bool notMyVBucket)
-        {
-            //its a retry
-            if (notMyVBucket && HasForwardMap())
-            {
-                //use the fast-forward map
-                var index = GetIndex(key);
-                return _vForwardBuckets[index];
-            }
-
-            //use the vbucket map
-            return MapKey(key);
         }
 
         /// <summary>
@@ -101,43 +105,23 @@ namespace Couchbase.Core.Sharding
             return _vBuckets[GetIndex(key)];
         }
 
-        public IMappedNode MapKey(byte[] key, bool notMyVBucket)
-        {
-            //its a retry
-            if (notMyVBucket && HasForwardMap())
-            {
-                //use the fast-forward map
-                var index = GetIndex(key);
-                return _vForwardBuckets[index];
-            }
-
-            //use the vbucket map
-            return MapKey(key);
-        }
-
-        bool HasForwardMap()
-        {
-            return _vForwardBuckets.Count > 0;
-        }
-
         public short GetIndex(string key) => VBucketMapper.GetVBucketId(key, _mask);
         public short GetIndex(byte[] key) => VBucketMapper.GetVBucketId(key, _mask);
 
         /// <summary>
-        /// Creates a mapping of VBuckets to nodes.
+        /// Creates a mapping of VBuckets to nodes from the chains of a vBucket map, active first.
         /// </summary>
-        /// <returns>A mapping of indexes and Vbuckets.</returns>
-        Dictionary<short, IVBucket> CreateVBucketMap()
+        /// <returns>The vBuckets, indexed by vBucket id.</returns>
+        IVBucket[] CreateVBuckets(short[][] chains)
         {
-            var vBucketMap = _vBucketServerMap.VBucketMap;
-            var vBuckets = new Dictionary<short, IVBucket>(vBucketMap.Length);
+            var vBuckets = new IVBucket[chains.Length];
 
-            for (var i = 0; i < vBucketMap.Length; i++)
+            for (var i = 0; i < chains.Length; i++)
             {
-                var currentMap = vBucketMap[i];
-                var primary = currentMap[0];
+                var chain = chains[i];
+                var primary = chain[0];
 
-                var numReplicas = currentMap.Length - 1;
+                var numReplicas = chain.Length - 1;
                 short[] replicas;
                 if (numReplicas <= 0)
                 {
@@ -146,62 +130,38 @@ namespace Couchbase.Core.Sharding
                 else
                 {
                     replicas = new short[numReplicas];
-                    currentMap.AsSpan(1).CopyTo(replicas);
+                    chain.AsSpan(1).CopyTo(replicas);
                 }
 
-                vBuckets.Add((short)i,
-                    _vBucketFactory.Create(_endPoints, (short)i, primary, replicas, Rev, _vBucketServerMap, _bucketName, _configVersion));
+                vBuckets[i] =
+                    _vBucketFactory.Create(_endPoints, (short)i, primary, replicas, Rev, _vBucketServerMap, _bucketName, _configVersion);
             }
             return vBuckets;
         }
 
+        // Read only, as the snapshot of a config is shared with no lock and must not change.
+        internal IReadOnlyList<IVBucket> GetVBucketsForwards() => _vForwardBuckets;
+
         /// <summary>
-        /// Creates a mapping of VBuckets to nodes.
+        /// Gets the forward map vBucket at the index. Returns false when the config has no forward map,
+        /// or when the forward map has no vBucket at the index.
         /// </summary>
-        /// <returns>A mapping of indexes and Vbuckets.</returns>
-        Dictionary<short, IVBucket> CreateVBucketMapForwards()
+        internal bool TryGetForwardVBucket(short index, out IVBucket forward)
         {
-            var vBucketMapForward = _vBucketServerMap.VBucketMapForward;
-            if (vBucketMapForward == null)
+            var forwards = _vForwardBuckets;
+            if ((uint)index < (uint)forwards.Length)
             {
-                return new Dictionary<short, IVBucket>(0);
+                forward = forwards[index];
+                return true;
             }
 
-            var vBucketMapForwards = new Dictionary<short, IVBucket>(vBucketMapForward.Length);
-
-            for (var i = 0; i < vBucketMapForward.Length; i++)
-            {
-                var currentForward = vBucketMapForward[i];
-                var primary = currentForward[0];
-
-                var numReplicas = vBucketMapForward.Length - 1;
-                short[] replicas;
-                if (numReplicas <= 0)
-                {
-                    replicas = Array.Empty<short>();
-                }
-                else
-                {
-                    replicas = new short[numReplicas];
-                    currentForward.AsSpan(1).CopyTo(replicas);
-                }
-
-                vBucketMapForwards.Add((short)i,
-                    _vBucketFactory.Create(_endPoints, (short)i, primary, replicas, Rev, _vBucketServerMap, _bucketName, _configVersion));
-            }
-
-            return vBucketMapForwards;
+            forward = null;
+            return false;
         }
 
-        internal Dictionary<short, IVBucket> GetVBuckets()
-        {
-            return _vBuckets;
-        }
-
-        internal Dictionary<short, IVBucket> GetVBucketsForwards()
-        {
-            return _vForwardBuckets;
-        }
+        [DoesNotReturn]
+        private static void ThrowVBucketNotFound(short index) =>
+            throw new KeyNotFoundException($"The vBucket map has no vBucket {index}.");
 
         public ulong Rev { get; set; }
 

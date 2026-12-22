@@ -24,6 +24,7 @@ namespace Couchbase.Core.Diagnostics.Metrics
         private LoggingMeterValueRecorder? _searchQueryHistograms;
         private LoggingMeterValueRecorder? _analyticsQueryHistograms;
         private LoggingMeterValueRecorder? _viewQueryHistograms;
+        private LoggingMeterValueRecorder? _managementHistograms;
 
         private readonly uint _intervalMilliseconds;
 
@@ -60,7 +61,7 @@ namespace Couchbase.Core.Diagnostics.Metrics
                 // But don't spend cycles serializing to JSON if logging is disabled
                 if (_options.ReportingEnabledValue && _logger.IsEnabled(LogLevel.Information))
                 {
-                    _logger.LogInformation(report.ToString());
+                    _logger.LogInformation("{report}", report.ToString());
                 }
             }
             catch(Exception e)
@@ -100,6 +101,9 @@ namespace Couchbase.Core.Diagnostics.Metrics
 
                 case OuterRequestSpans.ServiceSpan.ViewQuery:
                     return GetOrCreateValueRecorder(ref _viewQueryHistograms, OuterRequestSpans.ServiceSpan.ViewQuery);
+
+                case OuterRequestSpans.ServiceSpan.Management:
+                    return GetOrCreateValueRecorder(ref _managementHistograms, OuterRequestSpans.ServiceSpan.Management);
 
                 default:
                     return NoopValueRecorder.Instance;
@@ -145,6 +149,11 @@ namespace Couchbase.Core.Diagnostics.Metrics
             if (_viewQueryHistograms is not null)
             {
                 yield return _viewQueryHistograms.Histograms;
+            }
+
+            if (_managementHistograms is not null)
+            {
+                yield return _managementHistograms.Histograms;
             }
         }
 

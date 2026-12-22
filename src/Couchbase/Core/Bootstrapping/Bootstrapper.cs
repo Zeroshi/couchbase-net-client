@@ -9,15 +9,21 @@ using Microsoft.Extensions.Logging;
 namespace Couchbase.Core.Bootstrapping
 {
     /// <inheritdoc />
+    /// <remarks>
+    /// <see cref="Cluster"/> starts this loop, which asks the cluster to bootstrap again at each interval while it is
+    /// not bootstrapped. <see cref="ClusterBootstrap"/> does the bootstrap itself.
+    /// </remarks>
     internal class Bootstrapper : IBootstrapper
     {
         private readonly CancellationTokenSource _tokenSource;
         private readonly ILogger<Bootstrapper> _logger;
+        private readonly TimeProvider _timeProvider;
         private volatile int _disposed;
 
-        public Bootstrapper(ILogger<Bootstrapper> logger) : this(new CancellationTokenSource(), logger) { }
+        public Bootstrapper(ILogger<Bootstrapper> logger, TimeProvider timeProvider)
+            : this(new CancellationTokenSource(), logger, timeProvider) { }
 
-        public Bootstrapper(CancellationTokenSource tokenSource, ILogger<Bootstrapper> logger)
+        public Bootstrapper(CancellationTokenSource tokenSource, ILogger<Bootstrapper> logger, TimeProvider timeProvider)
         {
             // ReSharper disable ConditionIsAlwaysTrueOrFalse
             if (tokenSource == null)
@@ -28,10 +34,15 @@ namespace Couchbase.Core.Bootstrapping
             {
                 ThrowHelper.ThrowArgumentNullException(nameof(logger));
             }
+            if (timeProvider == null)
+            {
+                ThrowHelper.ThrowArgumentNullException(nameof(timeProvider));
+            }
             // ReSharper restore ConditionIsAlwaysTrueOrFalse
 
             _tokenSource = tokenSource;
             _logger = logger;
+            _timeProvider = timeProvider;
         }
 
         /// <inheritdoc />
@@ -70,12 +81,16 @@ namespace Couchbase.Core.Bootstrapping
                 if (!subject.IsBootstrapped)
                 {
                     _logger.LogDebug("The subject is not bootstrapped.");
+
+                    // A subject may record a failure in DeferredExceptions instead of throwing, so a
+                    // normal return is not success — clearing the list would report the failed attempt
+                    // as bootstrapped and stop the retry loop. Discard only the failures already
+                    // present, by identity: subjects clear the list themselves on success, so removing
+                    // by position could take this attempt's instead.
+                    var staleFailures = subject.DeferredExceptions.ToArray();
                     try
                     {
-                        await subject.BootStrapAsync().ConfigureAwait(false);
-                        subject.DeferredExceptions.Clear();
-
-                        _logger.LogDebug("The subject has successfully bootstrapped.");
+                        await subject.BootStrapAsync(token).ConfigureAwait(false);
                     }
                     catch (Exception e)
                     {
@@ -84,9 +99,28 @@ namespace Couchbase.Core.Bootstrapping
                         //catch any errors not caught in the bootstrap catch clause
                         subject.DeferredExceptions.Add(e);
                     }
+                    finally
+                    {
+                        // In a finally, so a subject which throws every attempt does not accumulate
+                        // one exception per poll indefinitely.
+                        foreach (var staleFailure in staleFailures)
+                        {
+                            subject.DeferredExceptions.Remove(staleFailure);
+                        }
+                    }
+
+                    if (subject.IsBootstrapped)
+                    {
+                        _logger.LogDebug("The subject has successfully bootstrapped.");
+                    }
+                    else
+                    {
+                        _logger.LogDebug("The subject did not bootstrap; {failureCount} deferred failure(s) recorded.",
+                            subject.DeferredExceptions.Count);
+                    }
                 }
 
-                await Task.Delay(SleepDuration, token).ConfigureAwait(false);
+                await _timeProvider.Delay(SleepDuration, token).ConfigureAwait(false);
             }
         }
 

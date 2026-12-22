@@ -1,16 +1,24 @@
+using Couchbase.KeyValue;
+
 namespace Couchbase.Core.IO.Operations
 {
     internal sealed class ReplicaRead<T> : OperationBase<T>
     {
         public override OpCode OpCode => OpCode.ReplicaRead;
 
-        public ReplicaRead(string key, short replicaIndex)
+        public ReplicaRead(string key, short replicaNumber)
         {
             Key = key;
-            ReplicaIdx = replicaIndex;
+            ReplicaIdx = replicaNumber;
         }
 
-        protected override void WriteExtras(OperationBuilder builder)
+        public ReplicaRead(string key, GetReplicaStrategy strategy)
+        {
+            Key = key;
+            ReplicaStrategy = strategy;
+        }
+
+        internal override void WriteExtras(OperationBuilder builder)
         {
         }
 
@@ -18,7 +26,7 @@ namespace Couchbase.Core.IO.Operations
         {
         }
 
-        protected override void WriteBody(OperationBuilder builder)
+        internal override void WriteBody(OperationBuilder builder)
         {
         }
     }

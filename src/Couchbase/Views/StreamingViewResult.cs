@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Couchbase.Core.Diagnostics.PeriodicStats;
 using Couchbase.Core.Diagnostics.Tracing;
 using Couchbase.Core.IO.Serializers;
 using Couchbase.Core.Exceptions;
@@ -25,6 +26,7 @@ namespace Couchbase.Views
     /// <typeparam name="TKey">Type of the key for each result row.</typeparam>
     /// <typeparam name="TValue">Type of the value for each result row.</typeparam>
     /// <seealso cref="IViewResult{TKey, TValue}" />
+    [Obsolete("The View service has been deprecated use the Query service instead.")]
     internal sealed class StreamingViewResult<TKey, TValue> : ViewResultBase<TKey, TValue>
     {
         private readonly IStreamingTypeDeserializer _deserializer;
@@ -84,9 +86,15 @@ namespace Couchbase.Views
         }
 
         /// <inheritdoc />
-#pragma warning disable 8425
-        public override async IAsyncEnumerator<IViewRow<TKey, TValue>> GetAsyncEnumerator(CancellationToken cancellationToken = default)
-#pragma warning restore 8425
+        public override IAsyncEnumerator<IViewRow<TKey, TValue>> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            var rows = ReadRowsAsync(cancellationToken);
+            return Stats is null
+                ? rows
+                : new ErrorCountingEnumerator<IViewRow<TKey, TValue>>(rows, Stats, StatsService.Views);
+        }
+
+        private async IAsyncEnumerator<IViewRow<TKey, TValue>> ReadRowsAsync(CancellationToken cancellationToken)
         {
             if (_hasReadRows)
             {

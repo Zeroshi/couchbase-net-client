@@ -1,18 +1,14 @@
 using System;
+using System.Diagnostics;
 using System.Threading.Tasks;
 using Couchbase.KeyValue;
 using Couchbase.Stellar.CombinationTests.Fixtures;
 
 namespace Couchbase.Stellar.CombinationTests.Utils;
 
-public class ConsistencyUtils
+public class ConsistencyUtils(StellarFixture fixture)
 {
-    private StellarFixture? _fixture;
-
-    public ConsistencyUtils(StellarFixture fixture)
-    {
-        _fixture = fixture;
-    }
+    private readonly StellarFixture? _fixture = fixture;
 
     public async Task WaitUntilBucketIsPresent(string bucketName, int limit = 10)
     {
@@ -22,12 +18,13 @@ public class ConsistencyUtils
         {
             try
             {
-                await _fixture!.CouchbaseCluster.Buckets.GetBucketAsync(bucketName).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                await _fixture.StellarCluster.Buckets.GetBucketAsync(bucketName);
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
                 continue;
             }
             isPresent = true;
@@ -44,13 +41,14 @@ public class ConsistencyUtils
         {
             try
             {
-                var bucket = await _fixture!.CouchbaseCluster.BucketAsync(bucketName).ConfigureAwait(false);
-                await bucket.ScopeAsync(scopeName).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                var bucket = await _fixture.StellarCluster.BucketAsync(bucketName);
+                await bucket.ScopeAsync(scopeName);
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
                 continue;
             }
             isPresent = true;
@@ -68,15 +66,16 @@ public class ConsistencyUtils
         {
             try
             {
-                var bucket = await _fixture!.CouchbaseCluster.BucketAsync(bucketName ?? "default").ConfigureAwait(false);
-                var scope = await bucket.ScopeAsync(scopeName ?? "_default").ConfigureAwait(false);
-                var collection = await scope.CollectionAsync(collectionName ?? "_default").ConfigureAwait(false);
-                await collection.UpsertAsync(docId, new { Content = "Content" }).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                var bucket = await _fixture.StellarCluster.BucketAsync(bucketName ?? "default");
+                var scope = await bucket.ScopeAsync(scopeName ?? "_default");
+                var collection = await scope.CollectionAsync(collectionName ?? "_default");
+                await collection.UpsertAsync(docId, new { Content = "Content" });
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
                 continue;
             }
             isPresent = true;
@@ -87,8 +86,9 @@ public class ConsistencyUtils
 
     public async Task WaitUntilCollectionIsDropped(string collectionName, string? bucketName = null, string? scopeName = null, int limit = 10)
     {
-        var bucket = await _fixture!.CouchbaseCluster.BucketAsync(bucketName ?? "default").ConfigureAwait(false);
-        var scope = await bucket.ScopeAsync(scopeName ?? "_default").ConfigureAwait(false);
+        Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+        var bucket = await _fixture.StellarCluster.BucketAsync(bucketName ?? "default");
+        var scope = await bucket.ScopeAsync(scopeName ?? "_default");
 
         bool isGone = false;
         short retryCount = 0;
@@ -96,8 +96,8 @@ public class ConsistencyUtils
         {
             try
             {
-                var collection = await scope.CollectionAsync(collectionName).ConfigureAwait(false);
-                await collection.UpsertAsync(Guid.NewGuid().ToString(), new { TestContent = "Test" }).ConfigureAwait(false);
+                var collection = await scope.CollectionAsync(collectionName);
+                await collection.UpsertAsync(Guid.NewGuid().ToString(), new { TestContent = "Test" });
             }
             catch (Exception)
             {
@@ -105,7 +105,7 @@ public class ConsistencyUtils
                 break;
             }
             retryCount++;
-            await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+            await Task.Delay(LinearBackoff(retryCount));
         }
 
         if (!isGone) throw new CouchbaseException($"The consistency util failed out after {limit} attempts.");
@@ -115,26 +115,26 @@ public class ConsistencyUtils
     {
         IGetResult? result = null;
 
-        bool isPresent = false;
+        var isPresent = false;
         short retryCount = 0;
         while (!isPresent && retryCount < limit)
         {
             try
             {
-                var bucket = await _fixture!.CouchbaseCluster.BucketAsync(bucketName ?? "default").ConfigureAwait(false);
-                var scope = await bucket.ScopeAsync(scopeName ?? "_default").ConfigureAwait(false);
-                var collection = await scope.CollectionAsync(collectionName ?? "_default").ConfigureAwait(false);
-                result = await collection.GetAsync(id).ConfigureAwait(false);
+                Debug.Assert(_fixture != null, nameof(_fixture) + " != null");
+                var bucket = await _fixture.StellarCluster.BucketAsync(bucketName ?? "default");
+                var scope = await bucket.ScopeAsync(scopeName ?? "_default");
+                var collection = await scope.CollectionAsync(collectionName ?? "_default");
+                result = await collection.GetAsync(id);
             }
             catch (Exception)
             {
                 retryCount++;
-                await Task.Delay(LinearBackoff(retryCount)).ConfigureAwait(false);
+                await Task.Delay(LinearBackoff(retryCount));
             }
 
             if (result != null)
             {
-                isPresent = true;
                 break;
             }
 

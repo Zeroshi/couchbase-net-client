@@ -9,50 +9,42 @@ using Xunit.Abstractions;
 namespace Couchbase.CombinationTests.Tests.Management;
 
 [Collection(CombinationTestingCollection.Name)]
-public class CollectionManagerTests
+public class CollectionManagerTests(
+    CouchbaseFixture fixture,
+    ITestOutputHelper outputHelper)
 {
-    private readonly CouchbaseFixture _fixture;
-    private readonly ITestOutputHelper _outputHelper;
-    private TestHelper _testHelper;
-    private volatile bool _isBucketFlushed;
-
-    public CollectionManagerTests(CouchbaseFixture fixture, ITestOutputHelper outputHelper)
-    {
-        _fixture = fixture;
-        _outputHelper = outputHelper;
-        _testHelper = new TestHelper(fixture);
-    }
+    private readonly TestHelper _testHelper = new(fixture);
 
     [Fact]
     public async Task Test_CreateCollection()
     {
-        var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
+        var bucket = await fixture.GetDefaultBucket();
 
         var id = "TestCollection" + Guid.NewGuid();
 
         var collectionManager = bucket.Collections;
         var settings = new CreateCollectionSettings(TimeSpan.FromSeconds(10));
 
-        var exception = await Record.ExceptionAsync(async () => await collectionManager.CreateCollectionAsync("_default", id, settings).ConfigureAwait(false)).ConfigureAwait(false);
+        var exception = await Record.ExceptionAsync(async () => await collectionManager.CreateCollectionAsync("_default", id, settings));
 
         Assert.Null(exception);
 
-        await collectionManager.DropCollectionAsync("_default", id).ConfigureAwait(false);
+        await collectionManager.DropCollectionAsync("_default", id);
     }
 
     [Fact]
     public async Task Test_DropCollection()
     {
-        var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
+        var bucket = await fixture.GetDefaultBucket();
 
         var id = "TestCollection" + Guid.NewGuid();
 
         var collectionManager = bucket.Collections;
         var settings = new CreateCollectionSettings(TimeSpan.FromSeconds(10));
 
-        await collectionManager.CreateCollectionAsync("_default", id, settings).ConfigureAwait(false);
+        await collectionManager.CreateCollectionAsync("_default", id, settings);
 
-        var exception = await Record.ExceptionAsync(async () => await collectionManager.DropCollectionAsync("_default", id).ConfigureAwait(false)).ConfigureAwait(false);
+        var exception = await Record.ExceptionAsync(async () => await collectionManager.DropCollectionAsync("_default", id));
 
         Assert.Null(exception);
     }
@@ -60,7 +52,7 @@ public class CollectionManagerTests
     [CouchbaseVersionDependentFact(MinVersion = "7.2.0")]
     public async Task Test_UpdateCollection_With_History_And_MaxExpiry()
     {
-        var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
+        var bucket = await fixture.GetDefaultBucket();
 
         var id = "TestCollection" + Guid.NewGuid();
 
@@ -68,20 +60,20 @@ public class CollectionManagerTests
         var createSettings = new CreateCollectionSettings(TimeSpan.FromMinutes(5), false);
         var updateSettings = new UpdateCollectionSettings(TimeSpan.FromMinutes(5), true);
 
-        await collectionManager.CreateCollectionAsync("_default", id, createSettings).ConfigureAwait(false);
+        await collectionManager.CreateCollectionAsync("_default", id, createSettings);
 
-        await _testHelper.WaitUntilCollectionIsPresent(id).ConfigureAwait(false);
+        await _testHelper.WaitUntilCollectionIsPresent(id);
 
         try
         {
-            await collectionManager.UpdateCollectionAsync("_default", id, updateSettings).ConfigureAwait(false);
+            await collectionManager.UpdateCollectionAsync("_default", id, updateSettings);
             Assert.True(true);
         }
         catch (CouchbaseException e)
         {
             if (e.Context.Message.Contains("Bucket must have storage_mode=magma"))
             {
-                _outputHelper.WriteLine("Test failed due to Bucket having a Couchstore backend instead of Magma, but operation went through to the server.");
+                outputHelper.WriteLine("Test failed due to Bucket having a Couchstore backend instead of Magma, but operation went through to the server.");
                 Assert.True(true);
             }
             else
@@ -90,6 +82,6 @@ public class CollectionManagerTests
             }
         }
 
-        await collectionManager.DropCollectionAsync("_default", id).ConfigureAwait(false);
+        await collectionManager.DropCollectionAsync("_default", id);
     }
 }

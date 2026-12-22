@@ -12,6 +12,7 @@ using Couchbase.Core.Retry.Search;
 using Couchbase.KeyValue;
 using Couchbase.Protostellar.Search.V1;
 using Couchbase.Search;
+using Couchbase.Search.Queries.Script;
 using Couchbase.Search.Queries.Vector;
 using Couchbase.Stellar.Core;
 using Couchbase.Stellar.Core.Retry;
@@ -32,7 +33,7 @@ namespace Couchbase.Stellar.Search
         {
             _stellarCluster = stellarCluster;
             _serializer = stellarCluster.TypeSerializer;
-            _searchClient = new SearchService.SearchServiceClient(_stellarCluster.GrpcChannel);
+            _searchClient = new SearchService.SearchServiceClient(_stellarCluster.CallInvoker);
             _dataMapper = new StellarSearchDataMapper();
             _retryHandler = stellarCluster.RetryHandler;
         }
@@ -49,6 +50,21 @@ namespace Couchbase.Stellar.Search
         {
             var opts = options?.AsReadOnly() ?? SearchOptions.DefaultReadOnly;
 
+            SearchOptions.ValidateScoring(opts.DisableScoring, opts.Scoring);
+
+            // The protocol has no score fusion fields, so a fusion strategy cannot be honoured here.
+            // SearchScoring.None() maps onto the protocol's existing disable_scoring field.
+            if (opts.Scoring?.RequiresScoreFusionCapability == true)
+            {
+                throw new FeatureNotAvailableException("Score fusion is not available over couchbase2.");
+            }
+
+            // The protocol has no custom score or filter query types. QueryConverter would also reject them, but this error names the feature.
+            if (query.ContainsCustomScriptQuery())
+            {
+                throw new FeatureNotAvailableException("Custom score or filter queries are not available over couchbase2.");
+            }
+
             var searchQuery = QueryConverter(query);
 
             var searchQueryRequest = new Couchbase.Protostellar.Search.V1.SearchQueryRequest
@@ -56,7 +72,7 @@ namespace Couchbase.Stellar.Search
                 IndexName = indexName,
                 Query = searchQuery,
                 IncludeExplanation = opts.IncludeLocations,
-                DisableScoring = opts.DisableScoring,
+                DisableScoring = opts.DisableScoring || opts.Scoring is not null,
                 IncludeLocations = opts.IncludeLocations
             };
 
@@ -69,21 +85,40 @@ namespace Couchbase.Stellar.Search
             if (opts.CollectionNames != null) searchQueryRequest.Collections.AddRange(opts.CollectionNames);
             opts.Facets?.ToList().ForEach(facet => searchQueryRequest.Facets.Add(facet.Name, facet.ToProto()));
 
-            var grpcCall = async () =>
-            {
-
-                var response = _searchClient.SearchQuery(searchQueryRequest,
-                    _stellarCluster.GrpcCallOptions(opts.TimeoutValue, opts.Token));
-                return await _dataMapper.MapAsync(response.ResponseStream, cancellationToken).ConfigureAwait(false);
-            };
             var stellarRequest = new StellarRequest
             {
                 Idempotent = true,
-                Token = opts.Token
+                Token = opts.Token,
+                Timeout = opts.TimeoutValue ?? _stellarCluster.ClusterOptions.SearchTimeout
             };
-            var response = _retryHandler.RetryAsync(grpcCall, stellarRequest);
 
-            return await response.ConfigureAwait(false);
+            using var childSpan = _stellarCluster.RequestTracer.RequestSpan(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.SearchQuery, opts.RequestSpan);
+            if (childSpan.CanWrite)
+            {
+                childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.System.Key, Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.System.Value);
+                childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.Service, Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.SearchQuery);
+                childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.Operation, Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.SearchQuery);
+                if (opts.ScopeName != null) childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.ScopeName, opts.ScopeName);
+                if (opts.CollectionNames?.FirstOrDefault() != null) childSpan.SetAttribute(Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.Attributes.CollectionName, opts.CollectionNames.FirstOrDefault()!);
+            }
+
+            stellarRequest.SetMetrics(
+                Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.SearchQuery,
+                Couchbase.Core.Diagnostics.Tracing.OuterRequestSpans.ServiceSpan.SearchQuery,
+                childSpan,
+                scopeName: opts.ScopeName,
+                collectionName: opts.CollectionNames?.FirstOrDefault());
+            var grpcCall = async () =>
+            {
+
+                // Disposed before childSpan ends, so the gRPC span does not outlive it (RFC 77).
+                using var response = _searchClient.SearchQuery(searchQueryRequest,
+                    _stellarCluster.GrpcCallOptions(stellarRequest.RemainingTimeout, opts.Token));
+                return await _dataMapper.MapAsync(response.ResponseStream, cancellationToken).ConfigureAwait(false);
+            };
+            var searchResponse = _retryHandler.RetryAsync(grpcCall, stellarRequest);
+
+            return await searchResponse.ConfigureAwait(false);
         }
 
         private Couchbase.Protostellar.Search.V1.Query QueryConverter(ISearchQuery searchRequest,
@@ -402,6 +437,9 @@ namespace Couchbase.Stellar.Search
                         protoQuery.MatchQuery.Operator = coreQuery.MatchOperator.Value.ToProto();
                 }
                     break;
+                default:
+                    throw new FeatureNotAvailableException(
+                        $"{couchbaseQuery.GetType().Name} is not supported over couchbase2.");
             }
 
             return protoQuery;

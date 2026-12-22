@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Couchbase.Core.Exceptions.KeyValue;
 using Couchbase.Core.IO;
 using Couchbase.Core.IO.Connections;
 using Couchbase.Core.IO.Operations;
@@ -11,6 +12,9 @@ using Xunit;
 
 namespace Couchbase.UnitTests.Core.IO.Connections
 {
+    // Assertions on IsCompleted are made without Task.Delay or Task.Yield because the
+    // async methods use SemaphoreSlim.WaitAsync / Task.WhenAll internally, which return
+    // structurally incomplete tasks when their preconditions are not met.
     public class InFlightOperationSetTests
     {
         #region AddAsync
@@ -47,13 +51,12 @@ namespace Couchbase.UnitTests.Core.IO.Connections
             // Act
 
             var addTask = set.AddAsync(state);
-            await Task.Delay(10);
-            Assert.False(addTask.IsCompleted);
+            Assert.False(addTask.IsCompleted); // semaphore is full
 
             Assert.True(set.TryRemove(6, out _));
 
-            // Wait up to 15 seconds for the task to complete
-            var whichCompleted = await Task.WhenAny(addTask, Task.Delay(15000));
+            // Wait up to 30 seconds for the task to complete
+            var whichCompleted = await Task.WhenAny(addTask, Task.Delay(30000));
 
             // Assert
 
@@ -75,12 +78,49 @@ namespace Couchbase.UnitTests.Core.IO.Connections
 
             await set.AddAsync(state);
 
-            // Wait up to 15 seconds for the task to complete
-            await Task.WhenAny(state.CompletionTask, Task.Delay(15000));
+            // Wait up to 30 seconds for the task to complete
+            await Task.WhenAny(state.CompletionTask, Task.Delay(30000));
 
             // Assert
 
             Assert.True(state.CompletionTask.IsCompleted);
+        }
+
+        // NCBC-4328 (A), fixed under NCBC-4372: SemaphoreSlim.Dispose drops pending waiters without completing them,
+        // and the pool's send path waits with no token, so a send waiting for a slot when its connection closed
+        // never completed, and neither did the connection's processor.
+        [Fact]
+        public async Task AddAsync_WaitingForASlot_FailsWhenTheSetIsDisposed()
+        {
+            // Arrange
+
+            var set = new InFlightOperationSet(1, TimeSpan.FromSeconds(75));
+            await set.AddAsync(MakeState(6));
+
+            var addTask = set.AddAsync(MakeState(5));
+            Assert.False(addTask.IsCompleted); // semaphore is full
+
+            // Act
+
+            set.Dispose();
+
+            // Assert
+
+            // Hangs (caught by --blame-hang) if the waiter is not released.
+            await Assert.ThrowsAsync<SocketNotAvailableException>(() => addTask);
+        }
+
+        [Fact]
+        public async Task AddAsync_AfterDispose_ThrowsSocketNotAvailable()
+        {
+            // Arrange
+
+            var set = new InFlightOperationSet(8, TimeSpan.FromSeconds(75));
+            set.Dispose();
+
+            // Act & Assert
+
+            await Assert.ThrowsAsync<SocketNotAvailableException>(() => set.AddAsync(MakeState(5)));
         }
 
         #endregion
@@ -227,18 +267,15 @@ namespace Couchbase.UnitTests.Core.IO.Connections
 
             var task = set.WaitForAllOperationsAsync(TimeSpan.FromSeconds(10));
 
-            // Assert
-
-            await Task.Delay(10).ConfigureAwait(false);
+            // See class comment — these are structurally incomplete (no states completed yet)
             Assert.False(task.IsCompleted, userMessage: "Task should not be complete before any states are complete.");
 
             state1.Complete(SlicedMemoryOwner<byte>.Empty);
-            await Task.Delay(10).ConfigureAwait(false);
             Assert.False(task.IsCompleted, userMessage: "Task should not be complete before all states are complete");
 
             state2.Complete(SlicedMemoryOwner<byte>.Empty);
 
-            await Task.WhenAny(task.AsTask(), Task.Delay(TimeSpan.FromSeconds(10)));
+            await Task.WhenAny(task.AsTask(), Task.Delay(TimeSpan.FromSeconds(30)));
             Assert.True(task.IsCompleted, userMessage: "Task should have been complete within a reasonable amount of time after all states were complete.");
         }
 

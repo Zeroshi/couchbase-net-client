@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using Couchbase.Core.Configuration.Server;
@@ -19,7 +20,8 @@ namespace Couchbase.Core.Sharding
         private readonly VBucketServerMap _vBucketServerMap;
         private readonly ILogger<VBucket> _logger;
         private readonly ICollection<HostEndpointWithPort> _endPoints;
-        private readonly string _vbucketIdToString;
+        private readonly ConfigVersion _configVersion;
+        private string? _text;
 
         public VBucket(ICollection<HostEndpointWithPort> endPoints, short index, short primary, short[] replicas, ulong rev,
             VBucketServerMap vBucketServerMap, string bucketName, ILogger<VBucket> logger, ConfigVersion configVersion)
@@ -37,7 +39,7 @@ namespace Couchbase.Core.Sharding
             _vBucketServerMap = vBucketServerMap;
             BucketName = bucketName;
             _logger = logger;
-            _vbucketIdToString = $"{Index}-{configVersion.ToString()}";
+            _configVersion = configVersion;
         }
 
         /// <summary>
@@ -102,9 +104,37 @@ namespace Couchbase.Core.Sharding
         }
 
         /// <summary>
+        /// Gets the server index of a replica from its replica number, meaning its position in the chain after the
+        /// active, 0 being the first replica. Returns -1 when the chain has no node in the server list there.
+        /// </summary>
+        internal short ReplicaServerIndex(int replicaNumber)
+        {
+            if ((uint)replicaNumber < (uint)_replicas.Length)
+            {
+                var server = _replicas[replicaNumber];
+                if (server >= 0 && server < _vBucketServerMap.EndPoints.Count)
+                {
+                    return server;
+                }
+            }
+
+            return -1;
+        }
+
+        /// <summary>
         /// Gets an array of replica indexes.
         /// </summary>
         public short[] Replicas => _replicas;
+
+        /// <summary>
+        /// Gets the number of replicas the bucket is configured with.
+        /// </summary>
+        public int NumReplicas => _vBucketServerMap.NumReplicas;
+
+        /// <summary>
+        /// Gets the number of servers in the vBucket server map.
+        /// </summary>
+        public int ServerCount => _vBucketServerMap.EndPoints.Count;
 
         /// <summary>
         /// Gets the index of the VBucket.
@@ -143,10 +173,9 @@ namespace Couchbase.Core.Sharding
 
         public string BucketName { get; }
 
-        public override string ToString()
-        {
-            return _vbucketIdToString;
-        }
+        // Built on first use: a KV operation logs it when Debug is on, and the vBucket does not change.
+        public override string ToString() =>
+            _text ??= Index.ToString(CultureInfo.InvariantCulture) + "-" + _configVersion.ToString();
     }
 }
 

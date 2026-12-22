@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using Couchbase.Query.Conversational;
 
 #nullable enable
 
@@ -47,12 +49,24 @@ namespace Couchbase.Core
             _clusterContext.GetRandomNodeForService(ServiceType.Analytics);
 
         /// <inheritdoc />
+        public IClusterNode GetRandomAnalyticsNode(IList<Uri>? excludedNodes) =>
+            _clusterContext.GetRandomNodeForService(ServiceType.Analytics, null, excludedNodes);
+
+        /// <inheritdoc />
         public IClusterNode GetRandomQueryNode() =>
             _clusterContext.GetRandomNodeForService(ServiceType.Query);
 
         /// <inheritdoc />
+        public IClusterNode GetRandomQueryNode(IList<Uri>? excludedNodes) =>
+            _clusterContext.GetRandomNodeForService(ServiceType.Query, null, excludedNodes);
+
+        /// <inheritdoc />
         public IClusterNode GetRandomSearchNode() =>
             _clusterContext.GetRandomNodeForService(ServiceType.Search);
+
+        /// <inheritdoc />
+        public IClusterNode GetRandomSearchNode(IList<Uri>? excludedNodes) =>
+            _clusterContext.GetRandomNodeForService(ServiceType.Search, null, excludedNodes);
 
         /// <inheritdoc />
         public IClusterNode GetRandomManagementNode() =>
@@ -67,6 +81,10 @@ namespace Couchbase.Core
             _clusterContext.GetRandomNodeForService(ServiceType.Eventing);
 
         #endregion
+
+        /// <inheritdoc />
+        public IClusterNode? GetQueryNode(string nodeUuid) =>
+            QueryNodes.TryResolve(_clusterContext.Nodes, nodeUuid, out var node) ? node : null;
     }
 }
 

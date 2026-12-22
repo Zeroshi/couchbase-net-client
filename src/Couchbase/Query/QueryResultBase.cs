@@ -5,7 +5,9 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Couchbase.Core.IO.HTTP;
 using Couchbase.Core.Retry;
+using Couchbase.Query.Conversational;
 using Couchbase.Utils;
 
 #nullable enable
@@ -126,14 +128,24 @@ namespace Couchbase.Query
             return RetryReason.NoRetry;
         }
 
-        public RetryReason RetryReason { get; protected set; } = RetryReason.NoRetry;
+        public RetryReason RetryReason { get; internal set; } = RetryReason.NoRetry;
 
         public Exception? NoRetryException { get; set; }
+
+        /// <summary>
+        /// Counts an error that arrives while the application reads the rows (RFC 0087), or null to count none.
+        /// </summary>
+        internal ICouchbaseHttpClientFactory? Stats { get; set; }
 
         /// <summary>
         /// Get the prepared query plan name stored in the cluster.
         /// </summary>
         public string? PreparedPlanName { get; protected set; }
+
+        /// <summary>
+        /// Fields returned by natural language requests and chats.
+        /// </summary>
+        internal NaturalLanguageResponse NaturalLanguage { get; } = new();
 
         /// <summary>
         /// Initializes the reader, and reads all attributes until result rows are encountered.

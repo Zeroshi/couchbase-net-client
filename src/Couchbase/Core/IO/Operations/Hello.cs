@@ -12,9 +12,13 @@ namespace Couchbase.Core.IO.Operations
 {
     internal sealed class Hello : OperationBase<ServerFeatures[]>
     {
+        /// <inheritdoc />
+        // the key is a connection identifier, and this runs before any bucket is selected.
+        internal override bool RequiresCollectionId => false;
+
         public override OpCode OpCode => OpCode.Helo;
 
-        protected override void WriteBody(OperationBuilder builder)
+        internal override void WriteBody(OperationBuilder builder)
         {
             var bufferLength = Content.Length * 2;
 
@@ -28,7 +32,7 @@ namespace Couchbase.Core.IO.Operations
             builder.Advance(bufferLength);
         }
 
-        protected override void WriteExtras(OperationBuilder builder)
+        internal override void WriteExtras(OperationBuilder builder)
         {
         }
 
@@ -64,7 +68,8 @@ namespace Couchbase.Core.IO.Operations
             return result;
         }
 
-        internal static string BuildHelloKey(ulong connectionId)
+        /// <param name="connectionId">The connection's ID with the SDK instance, as the SDK logs it.</param>
+        internal static string BuildHelloKey(string connectionId)
         {
             var agent = ClientIdentifier.GetClientDescription();
             if (agent.Length > 200)
@@ -74,7 +79,7 @@ namespace Couchbase.Core.IO.Operations
 
             return JsonSerializer.Serialize(new HelloKey
             {
-                Identifier = ClientIdentifier.FormatConnectionString(connectionId),
+                Identifier = connectionId,
                 Agent = agent
             }, InternalSerializationContext.Default.HelloKey);
         }

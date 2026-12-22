@@ -9,6 +9,7 @@ using Couchbase.Management.Views;
 
 namespace Couchbase.Views
 {
+    [Obsolete("The View service has been deprecated use the Query service instead.")]
     public class ViewOptions
     {
         internal ViewScanConsistency ScanConsistencyValue { get; set; }
@@ -34,6 +35,10 @@ namespace Couchbase.Views
         internal DesignDocumentNamespace @NamespaceValue { get; set; } = DesignDocumentNamespace.Production;
         internal ITypeSerializer? SerializerValue { get; set; }
         internal IRetryStrategy? RetryStrategyValue { get; set; }
+
+        /// <inheritdoc cref="Couchbase.Core.Retry.RequestBase.ExpectedErrorType"/>
+        internal Type? ExpectedErrorValue { get; set; }
+
         internal IRequestSpan? RequestSpanValue { get; private set; }
 
         /// <summary>

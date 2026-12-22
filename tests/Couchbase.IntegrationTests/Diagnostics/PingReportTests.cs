@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Couchbase.IntegrationTests.Fixtures;
+using Couchbase.Test.Common.Fixtures;
 using Xunit;
 
 namespace Couchbase.IntegrationTests.Diagnostics
@@ -21,8 +22,8 @@ namespace Couchbase.IntegrationTests.Diagnostics
         [Fact]
         public async Task Can_Get_PingReport()
         {
-            var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
-            var report = await bucket.PingAsync().ConfigureAwait(false);
+            var bucket = await _fixture.GetDefaultBucket();
+            var report = await bucket.PingAsync();
 
             Assert.NotNull(report);
             Assert.NotEmpty(report.Id);
@@ -43,15 +44,15 @@ namespace Couchbase.IntegrationTests.Diagnostics
                 ServiceType.Query
             };
 
-            var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
-            var report = await bucket.PingAsync(services).ConfigureAwait(false);
+            var bucket = await _fixture.GetDefaultBucket();
+            var report = await bucket.PingAsync(services);
 
             Assert.NotNull(report);
             Assert.NotEmpty(report.Id); // verify report Id has been assigned
             Assert.Equal(services.Length, report.Services.Count);
 
-            Assert.NotEmpty(report.Services["kv"].Where(e => e.Type == ServiceType.KeyValue)); // at least one KV
-            Assert.NotEmpty(report.Services["n1ql"].Where(e => e.Type == ServiceType.Query)); // at least one N1QL
+            Assert.Contains(report.Services["kv"], e => e.Type == ServiceType.KeyValue); // at least one KV
+            Assert.Contains(report.Services["n1ql"], e => e.Type == ServiceType.Query); // at least one N1QL
 
             Assert.False(report.Services.ContainsKey("view"));
             Assert.False(report.Services.ContainsKey("fts"));
@@ -62,16 +63,16 @@ namespace Couchbase.IntegrationTests.Diagnostics
         public async Task Can_Get_PingReport_With_ReportId()
         {
             const string reportId = "report-id";
-            var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
-            var report = await bucket.PingAsync(reportId).ConfigureAwait(false);
+            var bucket = await _fixture.GetDefaultBucket();
+            var report = await bucket.PingAsync(reportId);
 
             Assert.NotNull(report);
             Assert.NotEmpty(report.Services);
             Assert.Equal(reportId, report.Id);
-            Assert.NotEmpty(report.Services["kv"].Where(e => e.Type == ServiceType.KeyValue)); // at least one KV
-            Assert.NotEmpty(report.Services["view"].Where(e => e.Type == ServiceType.Views)); // at least one Index
-            Assert.NotEmpty(report.Services["n1ql"].Where(e => e.Type == ServiceType.Query)); // at least one N1QL
-            Assert.NotEmpty(report.Services["fts"].Where(e => e.Type == ServiceType.Search));
+            Assert.Contains(report.Services["kv"], e => e.Type == ServiceType.KeyValue); // at least one KV
+            Assert.Contains(report.Services["view"], e => e.Type == ServiceType.Views); // at least one Index
+            Assert.Contains(report.Services["n1ql"], e => e.Type == ServiceType.Query); // at least one N1QL
+            Assert.Contains(report.Services["fts"], e => e.Type == ServiceType.Search);
             Assert.Contains(report.Services["cbas"], e => e.Type == ServiceType.Analytics);
         }
 
@@ -85,15 +86,15 @@ namespace Couchbase.IntegrationTests.Diagnostics
                 ServiceType.Query
             };
 
-            var bucket = await _fixture.GetDefaultBucket().ConfigureAwait(false);
-            var report = await bucket.PingAsync(reportId, services).ConfigureAwait(false);
+            var bucket = await _fixture.GetDefaultBucket();
+            var report = await bucket.PingAsync(reportId, services);
 
             Assert.NotNull(report);
             Assert.Equal(reportId, report.Id);
             Assert.Equal(services.Length, report.Services.Count);
 
-            Assert.NotEmpty(report.Services["kv"].Where(e => e.Type == ServiceType.KeyValue)); // at least one KV
-            Assert.NotEmpty(report.Services["n1ql"].Where(e => e.Type == ServiceType.Query)); // at least one N1QL
+            Assert.Contains(report.Services["kv"], e => e.Type == ServiceType.KeyValue); // at least one KV
+            Assert.Contains(report.Services["n1ql"], e => e.Type == ServiceType.Query); // at least one N1QL
 
             Assert.False(report.Services.ContainsKey("view"));
             Assert.False(report.Services.ContainsKey("fts"));

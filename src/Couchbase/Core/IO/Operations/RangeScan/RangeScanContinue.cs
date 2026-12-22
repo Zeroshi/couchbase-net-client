@@ -11,6 +11,10 @@ namespace Couchbase.Core.IO.Operations.RangeScan
 {
     internal sealed class RangeScanContinue : OperationBase<IDictionary<string, IScanResult>>, IObserver<SlicedMemoryOwner<byte>>, IPreMappedVBucketOperation
     {
+        /// <inheritdoc />
+        // writes no key - identified by the scan UUID.
+        internal override bool RequiresCollectionId => false;
+
         //To hold the intermediate responses
         private List<SlicedMemoryOwner<byte>> _responses = new();
 
@@ -49,17 +53,17 @@ namespace Couchbase.Core.IO.Operations.RangeScan
 
         public ILogger<GetResult> Logger { get;set; }
 
-        protected override void WriteKey(OperationBuilder builder)
+        internal override void WriteKey(OperationBuilder builder, bool collectionsEnabled)
         {
             //no key
         }
 
-        protected override void WriteBody(OperationBuilder builder)
+        internal override void WriteBody(OperationBuilder builder)
         {
             // No body
         }
 
-        protected override void WriteExtras(OperationBuilder builder)
+        internal override void WriteExtras(OperationBuilder builder)
         {
             var extras = builder.GetSpan(28);
             Uuid.Memory.Span.CopyTo(extras);
@@ -132,8 +136,7 @@ namespace Couchbase.Core.IO.Operations.RangeScan
                     }
                     catch(Exception e)
                     {
-                        var ex = e.ToString();
-                        Logger.LogError(ex);
+                        Logger.LogError(e, "Failed to parse a range scan continue response");
                     }
 
                     if (scanResult != null)
@@ -172,8 +175,6 @@ namespace Couchbase.Core.IO.Operations.RangeScan
                         var keyLength = Leb128.Read(response.Slice(processed += 1).Memory.Span);
                         var key = ByteConverter.ToString(response.Slice(processed += keyLength.Length, (int)keyLength.Value).Memory.Span);
 
-                        Logger.LogDebug("Range Scan processing item {Content.Count} for opaque {opaque} for key {key}", Content.Count, Opaque, Key);//TODO: remove this later
-
                         var bodyLength = Leb128.Read(response.Slice(processed += (int)keyLength.Value).Memory.Span);
                         SlicedMemoryOwner<byte> body = response.Slice(processed += bodyLength.Length, (int)bodyLength.Value);
                         processed += (int)bodyLength.Value;
@@ -183,8 +184,7 @@ namespace Couchbase.Core.IO.Operations.RangeScan
                     }
                     catch(Exception e)
                     {
-                        var ex = e.ToString();
-                        Logger.LogError(ex);
+                        Logger.LogError(e, "Failed to parse a range scan continue response");
                     }
 
                     if (scanResult != null)

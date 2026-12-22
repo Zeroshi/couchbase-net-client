@@ -5,18 +5,24 @@ using System.Text.Json.Serialization;
 
 namespace Couchbase.Query
 {
+    [Newtonsoft.Json.JsonConverter(typeof(ReasonNewtonsoftConverter))]
+    [System.Text.Json.Serialization.JsonConverter(typeof(ReasonJsonConverter))]
     public class Reason
     {
         [JsonProperty("caller")]
+        [JsonPropertyName("caller")]
         public string Caller { get; set; }
 
         [JsonProperty("code")]
+        [JsonPropertyName("code")]
         public int Code { get; set; }
 
         [JsonProperty("key")]
+        [JsonPropertyName("key")]
         public string Key { get; set; }
 
         [JsonProperty("message")]
+        [JsonPropertyName("message")]
         public string Message { get; set; }
     }
 
@@ -27,22 +33,36 @@ namespace Couchbase.Query
         public string Message { get; set; }
 
         [JsonProperty("code")]
+        [JsonPropertyName("code")]
         public int Code { get; set; }
 
         [JsonProperty("name")]
+        [JsonPropertyName("name")]
         public string Name { get; set; }
 
         [JsonProperty("sev")]
+        [JsonPropertyName("sev")]
         public Severity Severity { get; set; }
 
         [JsonProperty("temp")]
+        [JsonPropertyName("temp")]
         public bool Temp { get; set; }
 
         [JsonProperty("reason")]
+        [JsonPropertyName("reason")]
         public Reason Reason { get; set; }
 
         [JsonProperty("retry")]
+        [JsonPropertyName("retry")]
         public bool Retry { get; set; }
+
+        // The transaction-protocol "cause" (retry/rollback/raise hints). Typed so it is populated by
+        // whichever serializer the cluster uses, rather than read out of AdditionalData as a
+        // serializer-specific node (JObject vs JsonElement) - the coupling that regressed in NCBC-4036.
+        [InterfaceStability(Level.Volatile)]
+        [JsonProperty("cause")]
+        [JsonPropertyName("cause")]
+        public QueryErrorCause Cause { get; set; }
 
         [InterfaceStability(Level.Volatile)]
         [Newtonsoft.Json.JsonExtensionData]
